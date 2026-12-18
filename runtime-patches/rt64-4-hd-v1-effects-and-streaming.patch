@@ -52,9 +52,10 @@
          bool load(const std::string &path, uint8_t *fileData, size_t fileDataMaxByteCount) const override {
 --- /dev/null
 +++ b/src/common/rt64_hd_effects.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,42 @@
 +#pragma once
 +#include <atomic>
++#include <cstdint>
 +#include <chrono>
 +#include <array>
 +#include <mutex>
@@ -63,6 +64,21 @@
 +inline std::atomic<float> bloom{0.20f}, lighting{0.30f}, shadows{0.35f}, ao{0.30f}, waterStrength{0.35f};
 +inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{50};
 +inline std::atomic<bool> capture{true}, capture2D{true}, textures{true}, grass{true}, particles{true}, leaves{true}, water{true}, framebuffers{true}, gameplay{false};
++inline std::atomic<uint64_t> lastPresentMs{0}, backgroundPauseUntilMs{0};
++inline std::atomic<float> presentFrameMs{0};
++inline uint64_t steadyMs() {return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
++inline void markRenderPressure(uint64_t holdMs=3000) {
++    const uint64_t until=steadyMs()+holdMs;
++    auto old=backgroundPauseUntilMs.load();
++    while(old<until && !backgroundPauseUntilMs.compare_exchange_weak(old,until)) {}
++}
++inline void recordPresent(unsigned targetRate) {
++    const auto now=steadyMs(),previous=lastPresentMs.exchange(now);
++    if(previous && now>=previous && now-previous<1000) {
++        const float delta=float(now-previous);presentFrameMs=delta;
++        if(delta>1500.0f/float(targetRate?targetRate:60))markRenderPressure();
++    }
++}
 +inline std::atomic<float> grassDensity{0.5f}, particleDensity{0.35f}, leafDensity{0.35f};
 +inline float seconds() {static const auto begin=std::chrono::steady_clock::now();return std::chrono::duration<float>(std::chrono::steady_clock::now()-begin).count();}
 +struct Camera { std::array<float,16> view{}; std::array<float,3> player{}; bool playing = false; };
@@ -72,8 +88,9 @@
 +    std::lock_guard lock(cameraMutex); cameras[address] = camera;
 +}
 +inline bool readCamera(unsigned address, Camera& camera) {
-+    std::unique_lock lock(cameraMutex, std::try_to_lock);
-+    if (!lock) return false;
++    // Publication only copies a small Camera value; contention must not turn
++    // valid camera data into a missing camera for an entire rendered frame.
++    std::lock_guard lock(cameraMutex);
 +    auto it = cameras.find(address); if (it == cameras.end()) return false;
 +    camera = it->second; return camera.playing;
 +}
@@ -248,7 +265,7 @@
          std::vector<Projection> projections;
 --- /dev/null
 +++ b/src/hle/rt64_hd_grass.h
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,478 @@
 +#pragma once
 +#include "common/rt64_hd_effects.h"
 +#include "rt64_workload.h"
@@ -503,17 +520,44 @@
 +                    auto bitangent=hlslpp::cross(localNormal,tangent);
 +                    const size_t contextIndex=contexts.size();
 +                    contexts.push_back({inverseLocalToWorld,tangent,bitangent,localNormal,modelScale,sourceWorld,leaf});
-+                    for(int gx=int(std::floor(minX/localSpacing));gx<=int(std::floor(maxX/localSpacing)) && testedCells<70000;++gx)
-+                    for(int gy=int(std::floor(minY/localSpacing));gy<=int(std::floor(maxY/localSpacing)) && testedCells<70000;++gy) {
-+                        ++testedCells;
-+                        const auto h=grassHash(gx,gy,drop)^triangleSeed;
-+                        float gridA=(gx+0.18f+float(h&255)/400.0f)*localSpacing;
-+                        float gridB=(gy+0.18f+float((h>>8)&255)/400.0f)*localSpacing;
-+                        float bx=gridA-float(local[0][axisA]),by=gridB-float(local[0][axisB]);
-+                        float u=(bx*float(localAC[axisB])-by*float(localAC[axisA]))/localArea;
-+                        float vv=(float(localAB[axisA])*by-float(localAB[axisB])*bx)/localArea;
-+                        if(u<0 || vv<0 || u+vv>1) continue;
-+                        const auto localRoot=local[0]+localAB*u+localAC*vv+localNormal*(0.006f/modelScale);
++                    // Reuse the immutable triangle lattice. Wind, player bending,
++                    // palette shading and camera culling still update every frame.
++                    struct GridRoot {hlslpp::float3 local;float u,v;uint32_t hash;int gx,gy;};
++                    struct GridEntry {std::array<hlslpp::float3,3> local{};float spacing=0;int x0=0,x1=-1,y0=0,y1=-1;uint32_t limit=0;std::vector<GridRoot> roots;};
++                    static std::unordered_map<uint64_t,GridEntry> grids;
++                    static size_t cachedCapacity=0;
++                    if(grids.size()>2048 || cachedCapacity>200000) {grids.clear();cachedCapacity=0;}
++                    const int x0=int(std::floor(minX/localSpacing)),x1=int(std::floor(maxX/localSpacing));
++                    const int y0=int(std::floor(minY/localSpacing)),y1=int(std::floor(maxY/localSpacing));
++                    if(x1<x0 || y1<y0)continue;
++                    const uint32_t cellLimit=uint32_t(std::min<uint64_t>(uint64_t(x1-x0+1)*uint64_t(y1-y0+1),70000-testedCells));
++                    auto& grid=grids[(uint64_t(triangleSeed)<<32)^turfHash^uint64_t(drop)];
++                    bool same=grid.spacing==localSpacing && grid.x0==x0 && grid.x1==x1 && grid.y0==y0 && grid.y1==y1 && grid.limit==cellLimit;
++                    for(int k=0;k<3 && same;++k)for(int axis=0;axis<3;++axis)same=same && float(grid.local[k][axis])==float(local[k][axis]);
++                    if(!same) {
++                        cachedCapacity-=grid.roots.capacity();
++                        grid.local={local[0],local[1],local[2]};grid.spacing=localSpacing;
++                        grid.x0=x0;grid.x1=x1;grid.y0=y0;grid.y1=y1;grid.limit=cellLimit;grid.roots.clear();
++                        uint32_t cellsBuilt=0;
++                        for(int gx=x0;gx<=x1 && cellsBuilt<cellLimit;++gx)
++                        for(int gy=y0;gy<=y1 && cellsBuilt<cellLimit;++gy) {
++                            ++cellsBuilt;
++                            const auto h=grassHash(gx,gy,drop)^triangleSeed;
++                            float gridA=(gx+0.18f+float(h&255)/400.0f)*localSpacing;
++                            float gridB=(gy+0.18f+float((h>>8)&255)/400.0f)*localSpacing;
++                            float bx=gridA-float(local[0][axisA]),by=gridB-float(local[0][axisB]);
++                            float u=(bx*float(localAC[axisB])-by*float(localAC[axisA]))/localArea;
++                            float vv=(float(localAB[axisA])*by-float(localAB[axisB])*bx)/localArea;
++                            if(u<0 || vv<0 || u+vv>1)continue;
++                            grid.roots.push_back({local[0]+localAB*u+localAC*vv,u,vv,h,gx,gy});
++                        }
++                    }
++                    if(!same)cachedCapacity+=grid.roots.capacity();
++                    testedCells+=cellLimit;
++                    for(const auto& cached:grid.roots) {
++                        const auto h=cached.hash;const auto gx=cached.gx,gy=cached.gy;
++                        const float u=cached.u,vv=cached.v;
++                        const auto localRoot=cached.local+localNormal*(0.006f/modelScale);
 +                        const hlslpp::float3 root=hlslpp::mul(hlslpp::float4(localRoot,1),localToWorld).xyz;
 +                        const float x=float(root.x),y=float(root.y),z=float(root.z);
 +                        // Large terrain triangles can extend behind the camera. Do not
@@ -720,7 +764,7 @@
  
  #include "common/rt64_thread.h"
  #include "rhi/rt64_render_hooks.h"
-@@ -435,6 +436,38 @@
+@@ -435,6 +436,42 @@
                      }
                  }
                  
@@ -756,10 +800,14 @@
 +                    static bool reportedHDDepth=false;
 +                    if(!reportedHDDepth) {fprintf(stderr,"HD: frame-paired lighting/contact shadows active (%ux%u)\n",colorTarget->hdSceneDepth->width,colorTarget->hdSceneDepth->height);reportedHDDepth=true;}
 +                }
++                if(const char* path=std::getenv("RAYMAN2_HD_TRACE")) {
++                    static FILE* trace=fopen(path,"w");
++                    if(trace) {fprintf(trace,"%llu,%d,%d,%d,%d,%d,%d\n",(unsigned long long)present.presentId,i,framesToPresent,int(colorTarget && colorTarget->hdSceneValid),int(renderParams.depthTexture!=nullptr),int(renderParams.worldLighting),int(hdCPUReplacement));fflush(trace);}
++                }
                  commandList->setFramebuffer(swapChainFramebuffer);
                  commandList->clearColor();
  
-@@ -450,7 +483,16 @@
+@@ -450,7 +487,16 @@
  
                  // RT64_FRAME_DUMP: the frame shown, read back for a test (rt64_frame_dump.h).
                  if (FrameDump *frameDump = FrameDump::get()) {
@@ -777,6 +825,14 @@
                  }
  
                  {
+@@ -542,6 +588,7 @@
+                 presentTimestamp = Timer::current();
+                 PhaseTimer phaseTimer(this, PhasePresent);
+                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
++                HD::recordPresent(targetRate);
+                 presentProfiler.logAndRestart();
+             }
+         }
 --- a/src/hle/rt64_present_queue.h
 +++ b/src/hle/rt64_present_queue.h
 @@ -29,6 +29,7 @@
@@ -1213,22 +1269,25 @@
  
          const bool presentEarly = !ext.presentQueue->viewRDRAM && (ext.enhancementConfig->presentation.mode == EnhancementConfiguration::Presentation::Mode::PresentEarly);
          const uint32_t screenFbAddress = newVI.fbAddress();
-@@ -2379,6 +2483,18 @@
+@@ -2379,6 +2483,21 @@
                  present.storage.resize(screenFbBytes);
                  memcpy(present.storage.data(), &RDRAM[screenFbAddress], screenFbBytes);
                  uint64_t newScreenHash = XXH3_64bits(present.storage.data(), screenFbBytes);
++                static uint64_t previousCPUHash = 0;
++                static uint32_t stableCPUFrames = 0;
 +                if (HD::framebuffers.load() && !screenFb && (hdCPUOnlyBoot || !HD::gameplay.load())) {
 +                    const uint64_t hash = newScreenHash ^ 0x4844435055494D47ULL ^ (uint64_t(screenFbSize.x) << 32) ^ (uint64_t(screenFbSize.y) << 8) ^ screenFbSiz;
-+                    present.hdCPUScreenHash = hash;
-+                    static uint64_t previousCPUHash = 0;
-+                    static uint32_t stableCPUFrames = 0;
 +                    stableCPUFrames = hash == previousCPUHash ? stableCPUFrames + 1 : 0;
 +                    previousCPUHash = hash;
++                    // Stability gates replacement as well as capture; a transient
++                    // CPU transition must never briefly select an old AI image.
++                    if(stableCPUFrames>=8)present.hdCPUScreenHash=hash;
 +                    if (stableCPUFrames >= 8 && !dumpingTexturesDirectory.empty()) {
 +                        captureHDFramebuffer(dumpingTexturesDirectory, hash, present.storage, screenFbSize.x, screenFbSize.y, screenFbSiz);
 +                        textureManager.uploadEmpty(this, ext.textureCache, workloadCounter, screenFbSize.x, screenFbSize.y, hash);
 +                    }
 +                }
++                else {previousCPUHash=0;stableCPUFrames=0;}
                  screenChangesMade = (newScreenHash != lastScreenHash);
  #           if defined(__EMSCRIPTEN__)
                  // A shown framebuffer whose RAM changed to what render to RAM copied into it is the frame already shown,
@@ -1537,7 +1596,17 @@
  
  // Limit texture sampling to the area the VI can sample of the texture.
  
-@@ -42,10 +43,130 @@
+@@ -25,7 +26,8 @@
+     const float2 HalfPixel = float2(0.5f, 0.5f) / gConstants.textureResolution;
+     float2 outsideBorder = step(LowerRight, uv);
+     float4 sampledColor = gInput.SampleLevel(gSampler, clamp(uv, HalfPixel, LowerRight - HalfPixel), 0);
+-    float4 gammaCorrectedColor = pow(sampledColor, gConstants.gamma);
++    float4 gammaCorrectedColor = sampledColor;
++    [branch] if(gConstants.gamma!=1.0f) gammaCorrectedColor=pow(sampledColor,gConstants.gamma);
+     gammaCorrectedColor.rgb *= max(1.0f - outsideBorder.x - outsideBorder.y, 0.0f);
+     gammaCorrectedColor.a = 1.0f;
+     return gammaCorrectedColor;
+@@ -42,10 +44,132 @@
      return SampleInput(uvTexspace / gConstants.textureResolution);
  }
  
@@ -1575,7 +1644,8 @@
 +    float3(-0.12648677f,-0.97608970f,0.08875505f)
 +};
 +float3 Bright(float2 uv) {
-+    float3 c = pow(saturate(SampleInput(uv).rgb), 2.2f);
++    float3 c = saturate(SampleInput(uv).rgb);
++    c *= c; // gamma-2 approximation avoids three pow operations for every bloom tap.
 +    float luminance = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 +    // Soft knee removes hard threshold rings around highlights.
 +    return c * smoothstep(0.35f, 0.75f, luminance);
@@ -1601,7 +1671,7 @@
 +            float3 dy = abs(up.z-p.z) < abs(down.z-p.z) ? p-up : down-p;
 +            float3 n = cross(dx, dy);
 +            float n2 = dot(n,n);
-+            if (n2 > 1e-12f && all(isfinite(p))) {
++            if (n2 > 1e-12f && isfinite(n2) && all(isfinite(p)) && all(isfinite(n))) {
 +                n *= rsqrt(n2);
 +                float3 toEye = float3(0,0,1);
 +                if (depthMode == 2) {
@@ -1652,9 +1722,10 @@
 +            glow += Bright(uv + sample.xy*radius*texel)*weight;
 +            weights += weight;
 +        }
-+        float3 sceneLinear = pow(max(color.rgb,0.0f),2.2f);
++        float3 sceneLinear = max(color.rgb,0.0f);
++        sceneLinear *= sceneLinear;
 +        sceneLinear += glow/max(weights,1e-6f) * gConstants.bloomStrength * 1.6f;
-+        color.rgb = pow(max(sceneLinear,0.0f),1.0f/2.2f);
++        color.rgb = sqrt(max(sceneLinear,0.0f));
 +    }
 +    return color;
 +}

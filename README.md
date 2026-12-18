@@ -9,7 +9,7 @@ An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n
 
 ## Download and play
 
-1. Get **Rayman264RecompHD-1.0.0-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
+1. Get **Rayman264RecompHD-1.0.1-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
 2. Extract the entire folder into a writable location. Run **Rayman2Recompiled.exe**.
 3. Select your own **Rayman 2: The Great Escape (USA)** ROM, then play.
 
@@ -41,7 +41,7 @@ Native Windows renderer exports. Texture coverage increases as you play.
 
 Defaults: **60 FPS**, **Balanced effects**, **2× MSAA**, **Background** upscaling. Graphics controls lighting, bloom, AO, shadows, water, grass, leaves, particles, capture and GPU budget. Sound offers Low, Balanced and Stable buffering.
 
-- **Background:** small jobs with cooldowns; completed textures appear during play. Default.
+- **Background:** small jobs with cooldowns; yields after missed frame deadlines or audio underruns. Completed textures appear during play. Large UI jobs wait for menus or after play. Default.
 - **Fast:** more throughput and GPU contention.
 - **After Play:** defer AI GPU work until the game closes.
 

@@ -1,5 +1,8 @@
 #include "hd_textures.h"
 #include <cstdio>
+#include "common/rt64_hd_effects.h"
+#include <thread>
+#include <fstream>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -10,6 +13,21 @@
 
 void hd_textures::start_bundled_worker(const std::filesystem::path& data_folder) {
 #ifdef _WIN32
+    // Report pressure from a separate low-frequency writer, never from an audio
+    // callback or the render thread. The worker yields until deadlines recover.
+    const auto monitorRoot=_wgetenv(L"RAYMAN2_HD_ROOT")?std::filesystem::path(_wgetenv(L"RAYMAN2_HD_ROOT")):data_folder/L"hd";
+    RT64::HD::markRenderPressure(5000);
+    static std::jthread monitor([monitorRoot](std::stop_token stop) {
+        std::error_code ec;std::filesystem::create_directories(monitorRoot,ec);
+        while(!stop.stop_requested()) {
+            const auto now=RT64::HD::steadyMs(),until=RT64::HD::backgroundPauseUntilMs.load();
+            const auto updated=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            const auto temp=monitorRoot/L"performance.tmp",dest=monitorRoot/L"performance.json";
+            {std::ofstream f(temp);f<<"{\"updated_ms\":"<<updated<<",\"cooldown_ms\":"<<(until>now?until-now:0)<<",\"frame_ms\":"<<RT64::HD::presentFrameMs.load()<<",\"gameplay\":"<<(RT64::HD::gameplay.load()?"true":"false")<<"}";}
+            MoveFileExW(temp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    });
     // The command-line HD launcher already owns a worker if it supplied this variable.
     if (_wgetenv(L"RAYMAN2_HD_ROOT") != nullptr) {
         return;

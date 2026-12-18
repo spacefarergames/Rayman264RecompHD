@@ -67,7 +67,7 @@
 #include "window_icon_bmp.h"
 #endif
 
-const std::string version_string = "1.0.0";
+const std::string version_string = "1.0.1";
 
 template<typename... Ts>
 void exit_error(const char* str, Ts ...args) {
@@ -223,6 +223,7 @@ void queue_samples(int16_t* audio_data, size_t sample_count) {
     }
     if(cur_queued_microseconds==0 && audio_primed) {
         ++underruns;
+        RT64::HD::markRenderPressure(5000);
         if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")) fprintf(stderr,"Audio: underrun recovery %llu\n",(unsigned long long)underruns);
         SDL_PauseAudioDevice(audio_device,1);audio_primed=false;
     }

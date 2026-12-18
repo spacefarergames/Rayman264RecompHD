@@ -227,6 +227,7 @@ class Worker:
         self.state_path = root / "state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self.retry = {}
+        self.fingerprints = {}
         self.playing = False
         # Invalidate cached outputs when the model or backend changes.
         digest = hashlib.sha256()
@@ -266,9 +267,21 @@ class Worker:
                 pass
         return False
 
+    def performance(self):
+        try:
+            status=json.loads((self.root / "performance.json").read_text())
+            return status if abs(time.time()*1000-status["updated_ms"])<3000 else {}
+        except (OSError,ValueError,KeyError,TypeError):
+            return {}
+
+    def background_paused(self):
+        return self.is_playing() and self.budget()==1 and self.performance().get("cooldown_ms",0)>0
+
     def scan(self, force=False):
-        if self.is_playing() and self.budget() == 0:
+        if (self.is_playing() and self.budget() == 0) or self.background_paused():
             return False
+        background=self.is_playing() and self.budget()==1
+        gameplay=self.performance().get("gameplay",False)
         for meta in sorted(self.dump.glob("*.v5.frame.json")):
             base = meta.name[:-11]
             target = self.dump / (base + ".png")
@@ -304,8 +317,15 @@ class Worker:
             if time.monotonic() < self.retry.get(key, 0):
                 continue
             try:
-                width, height = png_size(source)
-                fingerprint = hashlib.sha256(source.read_bytes() + self.model_key.encode()).hexdigest()
+                stat=source.stat()
+                signature=(stat.st_size,stat.st_mtime_ns)
+                cached=self.fingerprints.get(key)
+                if cached and cached[0]==signature:
+                    _,width,height,fingerprint=cached
+                else:
+                    width, height = png_size(source)
+                    fingerprint = hashlib.sha256(source.read_bytes() + self.model_key.encode()).hexdigest()
+                    self.fingerprints[key]=(signature,width,height,fingerprint)
                 previous = self.state.get(key, {})
                 if previous.get("fingerprint") == fingerprint and (self.pack / previous["path"]).exists():
                     if previous.get("alphaPolicy") != 1:
@@ -317,6 +337,10 @@ class Worker:
                         atomic_json(self.state_path, self.state)
                         self.publish()
                     continue
+                # Large UI/framebuffer jobs are retained for menus or after play.
+                # A single long dispatch can otherwise stall an integrated GPU.
+                if background and gameplay and width*height>128*128:
+                    continue
                 pending.append((source, key, width, height, fingerprint))
             except (OSError, ValueError) as error:
                 print(f"HD: {source.name}: {error}", flush=True)
@@ -326,7 +350,7 @@ class Worker:
         # Amortize Vulkan/model startup across small batches while publishing during play.
         batch_size = 1 if self.is_playing() and self.budget() == 1 else 16
         for begin in range(0, len(pending), batch_size):
-            if self.is_playing() and self.budget() == 0:
+            if (self.is_playing() and self.budget() == 0) or self.background_paused():
                 break
             batch_started=time.monotonic()
             batch = pending[begin:begin + batch_size]
@@ -338,7 +362,7 @@ class Worker:
                     shutil.copyfile(source, inputs / source.name)
                 command = [str(self.binary), "-i", str(inputs), "-o", str(outputs),
                            "-m", str(self.models), "-n", self.model, "-s", "4", "-z", "4",
-                           "-t", "64" if self.is_playing() and self.budget() == 1 else "128", "-j", "1:1:1", "-f", "png"]
+                           "-t", "32" if self.is_playing() and self.budget() == 1 else "128", "-j", "1:1:1", "-f", "png"]
                 try:
                     with (self.root / "upscayl.log").open("a", encoding="utf-8") as log:
                         result = subprocess.run(command, stdout=log, stderr=log, timeout=300,
@@ -367,7 +391,7 @@ class Worker:
                         print(f"HD: {source.name}: {error}", flush=True)
                         self.retry[key] = time.monotonic() + 60
             if self.is_playing() and self.budget() == 1:
-                time.sleep(max(2.0,min(15.0,(time.monotonic()-batch_started)*4.0)))
+                time.sleep(max(4.0,min(20.0,(time.monotonic()-batch_started)*8.0)))
         return changed
 
     def bundle(self):

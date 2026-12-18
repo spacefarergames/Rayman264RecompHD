@@ -91,7 +91,9 @@ class PipelineTests(unittest.TestCase):
     def upscale(self, command, **kwargs):
         output = Path(command[command.index("-o") + 1])
         for source in Path(command[command.index("-i") + 1]).glob("*.png"):
-            (output / source.name).write_bytes(png(8, 12))
+            from hd_textures import png_size
+            width,height=png_size(source)
+            (output / source.name).write_bytes(png(width*4,height*4))
         return type("Result", (), {"returncode": 0})()
 
     def test_legacy_output_is_repaired_without_gpu(self):
@@ -191,6 +193,39 @@ class PipelineTests(unittest.TestCase):
         marker.unlink()
         with patch("hd_textures.subprocess.run", side_effect=self.upscale):
             self.assertTrue(self.worker.scan(force=True))
+
+
+    def test_background_yields_under_render_pressure(self):
+        self.worker.playing=True
+        with patch.object(self.worker,"performance",return_value={"cooldown_ms":3000}), patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True))
+            gpu.assert_not_called()
+
+    def test_background_resumes_when_pressure_clears(self):
+        self.worker.playing=True
+        with patch.object(self.worker,"performance",return_value={"cooldown_ms":0}), patch("hd_textures.time.sleep"), patch("hd_textures.subprocess.run",side_effect=self.upscale) as gpu:
+            self.assertTrue(self.worker.scan(force=True))
+            gpu.assert_called_once()
+
+    def test_large_images_deferred_during_gameplay(self):
+        self.worker.playing=True
+        self.source.write_bytes(png(256,128))
+        with patch.object(self.worker,"performance",return_value={"gameplay":True,"cooldown_ms":0}), patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True));gpu.assert_not_called()
+        self.worker.playing=False
+        with patch("hd_textures.subprocess.run",side_effect=self.upscale) as gpu:
+            self.assertTrue(self.worker.scan(force=True));gpu.assert_called_once()
+
+    def test_stale_pressure_does_not_block_worker(self):
+        (self.root / "performance.json").write_text(json.dumps({"updated_ms":0,"cooldown_ms":999999}))
+        self.worker.playing=True
+        self.assertFalse(self.worker.background_paused())
+
+    def test_unchanged_sources_are_not_reread(self):
+        with patch("hd_textures.subprocess.run",side_effect=self.upscale):
+            self.assertTrue(self.worker.scan(force=True))
+        with patch("hd_textures.png_size",side_effect=AssertionError("Unchanged PNG reread")), patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True));gpu.assert_not_called()
 
 
 if __name__ == "__main__":

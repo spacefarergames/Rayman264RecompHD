@@ -124,3 +124,17 @@ cooldowns proportional to job duration. Fast increases GPU contention.
 
 Framebuffer replacement accepts stable CPU-rendered screens, including boot screens;
 live 3D buffers and transitions are excluded to prevent frozen overlays.
+
+## 1.0.1 stability update
+
+Camera reads wait for the small publication copy instead of treating contention as
+missing camera data. Immutable terrain lattice samples are cached with a bounded
+capacity; wind, color, reaction and source-matrix ownership remain live.
+
+The worker reads performance.json written by a separate low-frequency monitor.
+Background pauses after missed present deadlines or an audio underrun and resumes
+when pressure clears. Status older than three seconds is ignored. While gameplay
+is active, source images larger than 128x128 wait for menus or after play. Background
+uses 32-pixel tiles and longer cooldowns. Unchanged PNG fingerprints are cached.
+
+Framebuffer stability now gates selecting replacements, as well as dumping them.
