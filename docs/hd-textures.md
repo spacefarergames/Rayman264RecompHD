@@ -138,3 +138,22 @@ is active, source images larger than 128x128 wait for menus or after play. Backg
 uses 32-pixel tiles and longer cooldowns. Unchanged PNG fingerprints are cached.
 
 Framebuffer stability now gates selecting replacements, as well as dumping them.
+
+## 1.0.2 composition and lighting
+
+Vegetation follows the complete world scene for its camera, before foreground UI
+and framebuffer effects. Blades are 20% taller. Depth selection favors the primary
+native depth-writing scene rather than later UI or effect passes.
+
+Rayman 2 embeds its camera in model-view matrices. Lighting now follows the dominant
+scene transform's interpolation as well as projection/aspect interpolation. Its
+positions are camera-relative, and normals use continuous surface differences over
+several native pixels. A fixed world key light and soft player-following fill replace
+the time-based light sweep. These remain screen-space enhancements.
+
+CPU-only boot notices can follow an early 2D list. Whole-image replacement is latched
+off after the first depth-writing perspective scene, so gameplay transitions cannot
+reactivate it. Normal text/HUD/logo texture replacement remains enabled.
+
+Development input scripts support `seconds hdset lightingPercent vegetationFlag`
+for unattended rendering comparisons. This changes runtime values only.

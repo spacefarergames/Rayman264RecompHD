@@ -9,7 +9,7 @@ An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n
 
 ## Download and play
 
-1. Get **Rayman264RecompHD-1.0.1-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
+1. Get **Rayman264RecompHD-1.0.2-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
 2. Extract the entire folder into a writable location. Run **Rayman2Recompiled.exe**.
 3. Select your own **Rayman 2: The Great Escape (USA)** ROM, then play.
 
@@ -25,7 +25,7 @@ Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upsca
 | 2D assets | Text, HUD, logos and stable CPU-rendered boot screens |
 | Grass | Texture colors, randomized curved blades, gentle wind, reactive bending and anchored roots |
 | Foliage | Leaves on reviewed leafy surfaces; slow forest motes, including Fairy Glade |
-| Lighting | Screen-space lighting, bloom, contact shadows and AO with quality controls |
+| Lighting | Stable camera-relative lighting, player-following fill, bloom, contact shadows and AO |
 | Water | Ripples, glints and view-dependent sky/canopy environment reflections |
 | Presentation | HD artwork, animated launcher, blurred panels and 1.0 branding |
 | Timing/audio | Native attract-demo pacing, continuous resampling and selectable buffering |

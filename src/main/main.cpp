@@ -67,7 +67,7 @@
 #include "window_icon_bmp.h"
 #endif
 
-const std::string version_string = "1.0.1";
+const std::string version_string = "1.0.2";
 
 template<typename... Ts>
 void exit_error(const char* str, Ts ...args) {
@@ -371,6 +371,8 @@ struct ScriptedLevel {
 };
 static std::vector<ScriptedLevel> level_script;
 static std::vector<ScriptedInput> mouse_script;
+// Development-only A/B controls: <seconds> hdset <lighting percent> <vegetation 0/1>.
+static std::vector<ScriptedInput> hd_script;
 
 static void load_input_script(const char* path) {
     FILE* f = fopen(path, "r");
@@ -385,6 +387,9 @@ static void load_input_script(const char* path) {
         if (line[0] != '#' && sscanf(line, "%lf go %29s", &in.at, level) == 2) {
             level_script.push_back({ in.at, level });
         }
+        else if(line[0]!='#' && sscanf(line,"%lf hdset %f %u",&in.at,&in.x,&in.buttons)==3) {
+            hd_script.push_back(in);
+        }
         else if (line[0] != '#' && sscanf(line, "%lf mouse %f %f", &in.at, &in.x, &in.y) == 3) {
             mouse_script.push_back(in);
         }
@@ -397,9 +402,16 @@ static void load_input_script(const char* path) {
 
 static bool get_n64_input(int player_index, uint16_t* buttons_out, float* x_out, float* y_out) {
     bool ret = recompinput::profiles::get_n64_input(player_index, buttons_out, x_out, y_out);
-    if ((!input_script.empty() || !level_script.empty() || !mouse_script.empty()) && player_index == 0) {
+    if ((!input_script.empty() || !level_script.empty() || !mouse_script.empty() || !hd_script.empty()) && player_index == 0) {
         static const auto start = std::chrono::steady_clock::now();
         double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        static size_t next_hd=0;
+        while(next_hd<hd_script.size() && hd_script[next_hd].at<=now) {
+            const auto& hd=hd_script[next_hd++];
+            RT64::HD::lighting=std::clamp(hd.x,0.0f,100.0f)/100.0f;
+            RT64::HD::grass=RT64::HD::leaves=RT64::HD::particles=hd.buttons!=0;
+            fprintf(stderr,"--input: hdset lighting=%.0f vegetation=%u at %.1f s\n",hd.x,hd.buttons,now);
+        }
         static size_t next_level = 0;
         if (next_level < level_script.size() && level_script[next_level].at <= now) {
             // On resume, skip expired test transitions instead of starting several loads at once.

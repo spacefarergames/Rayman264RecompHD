@@ -56,7 +56,7 @@ void r2::init_config() {
     );
     recompui::config::create_controls_tab();
     auto& graphics = recompui::config::create_graphics_tab();
-    graphics.add_percent_number_option("hd_lighting", "Dynamic Lighting", "Surface lighting reconstructed from the matching scene depth and camera projection, with an animated directional light. Zero restores original lighting.", 30.0);
+    graphics.add_percent_number_option("hd_lighting", "Dynamic Lighting", "Stable world lighting with a soft player-following fill light, reconstructed from matching scene depth. Zero restores original lighting.", 30.0);
     graphics.add_percent_number_option("hd_bloom", "Bloom", "Soft glow around bright pixels. Set to zero to disable.", 20.0);
     graphics.add_percent_number_option("hd_shadows", "Real-time Contact Shadows", "Depth-based shadows near visible surfaces. Screen-space shadows cannot include objects outside the view. Set to zero to disable.", 35.0);
     graphics.add_percent_number_option("hd_ao", "Ambient Occlusion", "Subtle creases and contact shading using existing depth samples. No additional full-screen pass. Zero disables AO.", 30.0);

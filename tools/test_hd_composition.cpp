@@ -1,0 +1,27 @@
+#include "common/rt64_hd_composition.h"
+#include <vector>
+#include <cassert>
+#include <cstdio>
+struct Pair {std::vector<int> projections;unsigned projectionCount;};
+struct Sprite {unsigned fbPairIndex,projIndex;};
+int main() {
+    // The later perspective UI must not push grass after an intervening 2D HUD.
+    Pair p{{10,20,30,99},4};std::vector<Sprite> sprites{{0,1},{0,2},{1,1}};
+    RT64::HD::placeTerrainLayer(p,sprites,0,1,3);
+    assert((p.projections==std::vector<int>{10,99,20,30}));
+    assert(sprites[0].projIndex==2 && sprites[1].projIndex==3 && sprites[2].projIndex==1);
+    // Later native world redraws stay before terrain; all overlay passes follow it.
+    p={{10,11,12,20,30,99,88},7};sprites={{0,3},{0,4},{1,3}};
+    RT64::HD::placeTerrainLayer(p,sprites,0,3,5);
+    assert((p.projections==std::vector<int>{10,11,12,99,88,20,30}));
+    assert(sprites[0].projIndex==5 && sprites[1].projIndex==6 && sprites[2].projIndex==3);
+    unsigned priority=0,selected=0;
+    for(auto pass:std::vector<std::pair<unsigned,unsigned>>{{10,1200},{20,0},{30,24},{40,6}})
+        if(RT64::HD::acceptsSceneDepth(pass.second,priority)){priority=pass.second;selected=pass.first;}
+    assert(selected==10 && priority==1200);
+    // A new frame resets selection, rather than retaining the previous camera.
+    priority=0;assert(RT64::HD::acceptsSceneDepth(80,priority));
+    assert(!RT64::HD::acceptsSceneDepth(0,0));
+    assert(!RT64::HD::acceptsSceneDepth(1200,1200));
+    std::puts("Composition PASS: terrain before HUD/UI; sprite references preserved; primary scene depth retained");
+}

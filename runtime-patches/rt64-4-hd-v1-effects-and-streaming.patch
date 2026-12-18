@@ -51,6 +51,26 @@
          
          bool load(const std::string &path, uint8_t *fileData, size_t fileDataMaxByteCount) const override {
 --- /dev/null
++++ b/src/common/rt64_hd_composition.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++namespace RT64 { namespace HD {
++inline bool acceptsSceneDepth(uint32_t candidate,uint32_t current) {
++    return candidate>current;
++}
++// Appended terrain follows the complete native world scene, but precedes
++// overlays, even when a later UI projection also uses perspective geometry.
++template<class Pair,class Sprites>
++void placeTerrainLayer(Pair& pair,Sprites& sprites,uint32_t framebuffer,uint32_t insertion,uint32_t originalCount) {
++    const uint32_t added=pair.projectionCount-originalCount;
++    if(!added)return;
++    std::rotate(pair.projections.begin()+insertion,pair.projections.begin()+originalCount,pair.projections.begin()+pair.projectionCount);
++    for(auto& sprite:sprites)if(sprite.fbPairIndex==framebuffer && sprite.projIndex>=insertion)sprite.projIndex+=added;
++}
++} }
+--- /dev/null
 +++ b/src/common/rt64_hd_effects.h
 @@ -0,0 +1,42 @@
 +#pragma once
@@ -93,6 +113,31 @@
 +    std::lock_guard lock(cameraMutex);
 +    auto it = cameras.find(address); if (it == cameras.end()) return false;
 +    camera = it->second; return camera.playing;
++}
++} }
+--- /dev/null
++++ b/src/common/rt64_hd_scene.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include "rt64_hlslpp.h"
++#include <cmath>
++namespace RT64 { namespace HD {
++// Rayman embeds its camera in model-view matrices. For a static scene model,
++// M cancels here, retaining the exact camera used by the interpolated vertices.
++inline hlslpp::float4x4 interpolatedSceneInverse(const hlslpp::float4x4& nativeInverse,
++    const hlslpp::float4x4& nativeVP,const hlslpp::float4x4& renderedVP,
++    const hlslpp::float4x4& nativeMV,const hlslpp::float4x4& renderedMV) {
++    return hlslpp::mul(hlslpp::mul(hlslpp::mul(hlslpp::inverse(renderedVP),hlslpp::inverse(renderedMV)),
++        hlslpp::mul(nativeMV,nativeVP)),nativeInverse);
++}
++inline bool makeSceneCameraRelative(hlslpp::float4x4& inverse,hlslpp::float3& light) {
++    auto eye=hlslpp::mul(hlslpp::float4(0,0,1,0),inverse);
++    if(!std::isfinite(float(eye.w)) || std::abs(float(eye.w))<1e-7f)return false;
++    const auto origin=eye.xyz/eye.w;
++    for(int k=0;k<3;++k)if(!std::isfinite(float(origin[k])))return false;
++    const hlslpp::float4x4 shift(1,0,0,0,0,1,0,0,0,0,1,0,-float(origin.x),-float(origin.y),-float(origin.z),1);
++    inverse=hlslpp::mul(inverse,shift);light-=origin;
++    return true;
 +}
 +} }
 --- a/src/hle/rt64_application.cpp
@@ -245,29 +290,31 @@
  
      void FramebufferPair::reset() {
 +        hdTerrainGenerated = false;
-+        hdProjectionValid = false; hdWorldLighting = false;
++        hdProjectionValid = false; hdWorldLighting = false; hdDepthPriority=0;
          fastPaths = {};
          flushReason = FlushReason::None;
          displayListAddress = 0;
 --- a/src/hle/rt64_framebuffer_pair.h
 +++ b/src/hle/rt64_framebuffer_pair.h
-@@ -35,6 +35,11 @@
+@@ -35,6 +35,12 @@
              bool clearDepthOnly : 1;
          } fastPaths;
  
 +        bool hdTerrainGenerated = false;
 +        bool hdProjectionValid = false, hdWorldLighting = false;
-+        uint32_t hdDepthAddress = 0, hdProjectionIndex = 0;
++        uint32_t hdDepthAddress = 0, hdProjectionIndex = 0, hdDepthPriority = 0;
 +        hlslpp::float4x4 hdInvProjection = hlslpp::float4x4::identity();
++        hlslpp::float3 hdLightPosition = {0,0,0};
 +        hlslpp::float4 hdDepthViewport = hlslpp::float4(1,1,1,0);
          uint32_t displayListAddress;
          uint64_t displayListCounter;
          std::vector<Projection> projections;
 --- /dev/null
 +++ b/src/hle/rt64_hd_grass.h
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,477 @@
 +#pragma once
 +#include "common/rt64_hd_effects.h"
++#include "common/rt64_hd_composition.h"
 +#include "rt64_workload.h"
 +#include <chrono>
 +#include <cstdio>
@@ -349,8 +396,12 @@
 +        pair.hdTerrainGenerated=true;
 +        const uint32_t originalProjectionCount=pair.projectionCount;
 +        // Collect before appending: adding projections can reallocate the vector.
-+        struct Batch { uint32_t projection, world; DrawCall source; std::vector<uint32_t> grassFaces, moteFaces; uint16_t minWorld=65535, maxWorld=0; };
++        struct Batch { uint32_t projection, world, sourceProjection; DrawCall source; std::vector<uint32_t> grassFaces, moteFaces; uint16_t minWorld=65535, maxWorld=0; };
 +        std::vector<Batch> batches;
++        uint32_t worldInsertion=0;
++        Camera primaryCamera;bool havePrimary=false;
++        if(pair.hdProjectionValid)for(const auto& entry:workload.physicalAddressTransformMap)
++            if(entry.second==pair.hdProjectionIndex && readCamera(entry.first,primaryCamera)){havePrimary=true;break;}
 +        for(uint32_t pi=0;pi<originalProjectionCount;++pi) {
 +            const auto& proj=pair.projections[pi];
 +            const uint32_t t=proj.transformsIndex;
@@ -359,6 +410,11 @@
 +            for(const auto& item:workload.physicalAddressTransformMap) {
 +                if(item.second==t && readCamera(item.first,camera)) {haveCamera=true;break;}
 +            }
++            bool sameWorldCamera=haveCamera;
++            if(havePrimary)for(int k=0;k<16;++k)sameWorldCamera=sameWorldCamera && std::abs(camera.view[k]-primaryCamera.view[k])<0.001f;
++            if(sameWorldCamera && proj.type==Projection::Type::Perspective)
++                for(uint32_t ci=0;ci<proj.gameCallCount;++ci)
++                    if(proj.gameCalls[ci].callDesc.otherMode.zUpd() && !proj.gameCalls[ci].callDesc.hdGenerated)worldInsertion=pi+1;
 +            hlslpp::float4x4 view=hlslpp::float4x4::identity();
 +            if(haveCamera) {
 +                const auto& m=camera.view;
@@ -435,7 +491,7 @@
 +                    data.worldTransformPhysicalAddresses.push_back(0x00FFE000U+t*64);
 +                    data.worldTransformSegmentedAddresses.push_back(0);
 +                    data.worldTransformVertexIndices.push_back(data.vertexCount());
-+                    batchIndex=int(batches.size());batches.push_back({t,w,source,{},{}});
++                    batchIndex=int(batches.size());batches.push_back({t,w,pi,source,{},{}});
 +                }
 +                auto& batch=batches[batchIndex];
 +                const auto image=turfColors.find(turfHash);
@@ -630,7 +686,7 @@
 +                            bend.flat+=(touch*0.68f-bend.flat)*response;
 +                            float phase=float(h&1023)*0.00614f;
 +                            float wind=std::sin(time*0.85f+windPhase)+0.35f*std::sin(time*1.35f+phase);
-+                            float height=(0.08f+std::pow(float((h>>16)&255)/255.0f,1.3f)*0.22f)*fade*(1-bend.flat);
++                            float height=(0.096f+std::pow(float((h>>16)&255)/255.0f,1.3f)*0.264f)*fade*(1-bend.flat);
 +                            for(int cross=0;cross<2;++cross) {
 +                                float angle=phase+cross*2.39996f;
 +                                float bladeHeight=height*(cross?0.60f+float((h>>8)&255)*0.0013f:1.0f);
@@ -711,19 +767,8 @@
 +            };
 +            addCall(batch.grassFaces,false);addCall(batch.moteFaces,true);
 +        }
-+        // Background/sky rectangles precede the world. Drawing grass before those
-+        // leaves its depth behind while the sky overwrites its color. Insert only
-+        // after the final world projection, before subsequent HUD/transition draws.
-+        uint32_t insertion=originalProjectionCount;
-+        for(uint32_t pi=0;pi<originalProjectionCount;++pi) {
-+            if(pair.projections[pi].type==Projection::Type::Perspective) insertion=pi+1;
-+        }
-+        if(insertion<originalProjectionCount && pair.projectionCount>originalProjectionCount) {
-+            const uint32_t added=pair.projectionCount-originalProjectionCount;
-+            std::rotate(pair.projections.begin()+insertion,pair.projections.begin()+originalProjectionCount,pair.projections.begin()+pair.projectionCount);
-+            for(auto& sprite:workload.spriteCommands)
-+                if(sprite.fbPairIndex==fi && sprite.projIndex>=insertion) sprite.projIndex+=added;
-+        }
++        if(worldInsertion==0)for(const auto& batch:batches)worldInsertion=std::max(worldInsertion,batch.sourceProjection+1);
++        if(pair.projectionCount>originalProjectionCount)placeTerrainLayer(pair,workload.spriteCommands,fi,worldInsertion,originalProjectionCount);
 +    }
 +    // Per-call GPU parameter arrays are emitted in draw order. Inserting terrain
 +    // before HUD projections must renumber every call to preserve that indexing.
@@ -764,7 +809,7 @@
  
  #include "common/rt64_thread.h"
  #include "rhi/rt64_render_hooks.h"
-@@ -435,6 +436,42 @@
+@@ -435,6 +436,43 @@
                      }
                  }
                  
@@ -789,6 +834,7 @@
 +                    renderParams.depthViewport=colorTarget->hdSceneDepthViewport;
 +                    renderParams.depthViewport.y=1.0f; // Aspect is already in the rendered projection.
 +                    renderParams.worldLighting=colorTarget->hdSceneWorldLighting;
++                    renderParams.pointLightPosition=colorTarget->hdSceneLightPosition;
 +                    commandList->barriers(RenderBarrierStage::GRAPHICS,RenderTextureBarrier(renderParams.depthTexture,RenderTextureLayout::SHADER_READ));
 +                    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS") && framesToPresent>1 && (usingMSAA || i>0)) {
 +                        static bool notedInterpolated[2]={false,false};
@@ -807,7 +853,7 @@
                  commandList->setFramebuffer(swapChainFramebuffer);
                  commandList->clearColor();
  
-@@ -450,7 +487,16 @@
+@@ -450,7 +488,16 @@
  
                  // RT64_FRAME_DUMP: the frame shown, read back for a test (rt64_frame_dump.h).
                  if (FrameDump *frameDump = FrameDump::get()) {
@@ -825,7 +871,7 @@
                  }
  
                  {
-@@ -542,6 +588,7 @@
+@@ -542,6 +589,7 @@
                  presentTimestamp = Timer::current();
                  PhaseTimer phaseTimer(this, PhasePresent);
                  swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
@@ -1104,7 +1150,7 @@
  
  //#define ASSERT_ON_BLENDER_EMULATION
  #define SYNC_ON_EVERY_FB_PAIR 0
-@@ -674,6 +675,41 @@
+@@ -674,6 +675,50 @@
              colorFb->lastWriteTimestamp = writeTimestamp;
              framebufferManager.changeRAM(colorFb, colorFb->addressStart, colorFb->addressStart + colorFbBytes);
  
@@ -1114,11 +1160,16 @@
 +                for (uint32_t pi = 0; pi < fbPair.projectionCount; ++pi) {
 +                    const auto& projection = fbPair.projections[pi];
 +                    if (projection.type != Projection::Type::Perspective) continue;
++                    hdCPUOnlyBoot=false;
 +                    uint32_t triangles = 0;
-+                    for (uint32_t ci = 0; ci < projection.gameCallCount; ++ci) triangles += projection.gameCalls[ci].callDesc.triangleCount;
++                    for (uint32_t ci = 0; ci < projection.gameCallCount; ++ci) {
++                        const auto& call=projection.gameCalls[ci].callDesc;
++                        if(!call.hdGenerated && call.otherMode.zUpd())triangles+=call.triangleCount;
++                    }
 +                    const auto t = projection.transformsIndex;
 +                    if (triangles > bestTriangles && t < workload.drawData.projTransforms.size()) {
 +                        bestTriangles = triangles;
++                        fbPair.hdDepthPriority = triangles;
 +                        fbPair.hdProjectionIndex = t;
 +                        fbPair.hdDepthAddress = depthFb->addressStart;
 +                        fbPair.hdInvProjection = hlslpp::inverse(workload.drawData.projTransforms[t]);
@@ -1134,8 +1185,12 @@
 +                            const auto& m = camera.view;
 +                            const auto view = hlslpp::float4x4(m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15]);
 +                            const auto scale = hlslpp::float4x4(worldScale,0,0,0,0,worldScale,0,0,0,0,worldScale,0,0,0,0,1);
-+                            fbPair.hdInvProjection = hlslpp::inverse(hlslpp::mul(hlslpp::mul(view,scale), matrix));
++                            const auto cameraInverse=hlslpp::inverse(view);
++                            const auto cameraOrigin=cameraInverse[3].xyz/cameraInverse[3].w;
++                            auto relativeView=view;relativeView[3]=hlslpp::float4(0,0,0,1);
++                            fbPair.hdInvProjection = hlslpp::inverse(hlslpp::mul(hlslpp::mul(relativeView,scale), matrix));
 +                            fbPair.hdDepthViewport.x = 1;
++                            fbPair.hdLightPosition=hlslpp::float3(camera.player[0],camera.player[1],camera.player[2]+1.4f)-cameraOrigin;
 +                            fbPair.hdWorldLighting = true;
 +                            break;
 +                        }
@@ -1146,7 +1201,7 @@
              bool depthWrite = fbPair.depthWrite && (depthFb != nullptr);
              if (depthWrite && (depthWriteWidth > 0)) {
                  uint32_t depthFbBytes = depthFb->imageRowBytes(depthWriteWidth) * depthFb->height;
-@@ -764,6 +800,7 @@
+@@ -764,6 +809,7 @@
                  return;
              }
  
@@ -1154,16 +1209,16 @@
              if (!callTile.tileCopyUsed) {
                  if (callTile.tmemHashOrID != 0) {
                      textureManager.uploadEmpty(this, ext.textureCache, workload.submissionFrame, callTile.sampleWidth, callTile.sampleHeight, callTile.tmemHashOrID);
-@@ -1032,6 +1069,8 @@
+@@ -1032,6 +1078,8 @@
      }
  
      void State::listProcessBegin() {
-+        // After rendering starts, CPU writes include live framebuffer transitions.
-+        hdCPUOnlyBoot = false;
++        // CPU-only boot notices can follow an early 2D list. The first
++        // depth-writing perspective scene ends whole-image replacement instead.
          dlCpuProfiler.start();
      }
  
-@@ -1232,6 +1271,49 @@
+@@ -1232,6 +1280,49 @@
              }
          }
  
@@ -1213,7 +1268,7 @@
          // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
          const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
          const bool scaleLOD = ext.enhancementConfig->textureLOD.scale;
-@@ -1250,7 +1332,7 @@
+@@ -1250,7 +1341,7 @@
                      auto &debuggerDesc = gameCall.debuggerDesc;
                      auto &meshDesc = gameCall.meshDesc;
                      auto &shaderDesc = gameCall.shaderDesc;
@@ -1222,7 +1277,7 @@
                      debuggerDesc.highlightColor = 0;
  
  #               if SCRIPT_ENABLED
-@@ -1258,8 +1340,10 @@
+@@ -1258,8 +1349,10 @@
  #               endif
  
                      if (proj.usesViewport()) {
@@ -1235,7 +1290,7 @@
                      }
                      else {
                          meshDesc.rawVertexStart = rawVertexIndex;
-@@ -1418,6 +1502,25 @@
+@@ -1418,6 +1511,25 @@
                      // threshold of 0 and keeps every pixel, as a covered pixel is on a console, with no change to its
                      // shader. A dithered compare (a random threshold) is left as it was.
                      interop::RDPParams rdpParams = gameCall.callDesc.rdpParams;
@@ -1261,7 +1316,7 @@
                      if ((callDesc.otherMode.alphaCompare() == G_AC_THRESHOLD) && callDesc.otherMode.alphaCvgSel() &&
                          !callDesc.otherMode.cvgXAlpha())
                      {
-@@ -2278,6 +2381,7 @@
+@@ -2278,6 +2390,7 @@
          Present &present = ext.presentQueue->presents[presentCursor];
          present.fbOperations.clear();
          present.storage.clear();
@@ -1269,13 +1324,13 @@
  
          const bool presentEarly = !ext.presentQueue->viewRDRAM && (ext.enhancementConfig->presentation.mode == EnhancementConfiguration::Presentation::Mode::PresentEarly);
          const uint32_t screenFbAddress = newVI.fbAddress();
-@@ -2379,6 +2483,21 @@
+@@ -2379,6 +2492,21 @@
                  present.storage.resize(screenFbBytes);
                  memcpy(present.storage.data(), &RDRAM[screenFbAddress], screenFbBytes);
                  uint64_t newScreenHash = XXH3_64bits(present.storage.data(), screenFbBytes);
 +                static uint64_t previousCPUHash = 0;
 +                static uint32_t stableCPUFrames = 0;
-+                if (HD::framebuffers.load() && !screenFb && (hdCPUOnlyBoot || !HD::gameplay.load())) {
++                if (HD::framebuffers.load() && !screenFb && hdCPUOnlyBoot) {
 +                    const uint64_t hash = newScreenHash ^ 0x4844435055494D47ULL ^ (uint64_t(screenFbSize.x) << 32) ^ (uint64_t(screenFbSize.y) << 8) ^ screenFbSiz;
 +                    stableCPUFrames = hash == previousCPUHash ? stableCPUFrames + 1 : 0;
 +                    previousCPUHash = hash;
@@ -1303,15 +1358,17 @@
          // interpreter stores in [1 + offset / 256], for each 256 bytes of RDRAM's first 8 MB it reads a command from, the
 --- a/src/hle/rt64_workload_queue.cpp
 +++ b/src/hle/rt64_workload_queue.cpp
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,9 @@
  //
  
  #include "rt64_workload_queue.h"
++#include "common/rt64_hd_composition.h"
++#include "common/rt64_hd_scene.h"
 +#include "common/rt64_hd_effects.h"
  
  #include "common/rt64_thread.h"
  
-@@ -579,6 +580,8 @@
+@@ -579,6 +582,8 @@
          FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
          RenderTargetManager &targetManager = ext.sharedResources->renderTargetManager;
          const bool usingMSAA = (targetManager.multisampling.sampleCount > 1);
@@ -1320,13 +1377,15 @@
  
          rendererCPUProfiler.start();
  
-@@ -1108,6 +1111,29 @@
+@@ -1108,6 +1113,71 @@
                      
                      framebufferRenderer->recordFramebuffer(ext.workloadGraphicsWorker, framebufferIndex++);
  
-+                    if(colorTarget && hdSceneTargets.insert(colorTarget).second) colorTarget->hdSceneValid=false;
-+                    if(colorTarget && colorImg.formatChanged) colorTarget->hdSceneValid=false;
++                    if(colorTarget && hdSceneTargets.insert(colorTarget).second) {colorTarget->hdSceneValid=false;colorTarget->hdScenePriority=0;}
++                    // A later 2D format switch does not invalidate the saved world depth.
++                    // New-frame selection and actual texture resize already reset it.
 +                    if(captureHDScene && colorTarget && depthTarget && fbPair.hdProjectionValid &&
++                        HD::acceptsSceneDepth(fbPair.hdDepthPriority,colorTarget->hdScenePriority) &&
 +                        colorTarget->width==depthTarget->width && colorTarget->height==depthTarget->height) {
 +                        if(!colorTarget->hdSceneDepth) colorTarget->hdSceneDepth=std::make_unique<RenderTarget>(0,Framebuffer::Type::Color,RenderMultisampling{},false);
 +                        auto& snapshot=*colorTarget->hdSceneDepth;
@@ -1334,14 +1393,54 @@
 +                        snapshot.copyFromTarget(ext.workloadGraphicsWorker,depthTarget,0,0,depthTarget->width,depthTarget->height,ext.shaderLibrary,true);
 +                        colorTarget->hdSceneInvProjection=fbPair.hdInvProjection;
 +                        colorTarget->hdSceneDepthViewport=fbPair.hdDepthViewport;
-+                        // The depth copy belongs to this interpolated draw, including
-+                        // its aspect correction. Carry the same camera into lighting.
 +                        const auto hdT=fbPair.hdProjectionIndex;
-+                        if(hdT<workload.drawData.modViewProjTransforms.size()) {
-+                            const auto correction=hlslpp::mul(hlslpp::inverse(workload.drawData.modViewProjTransforms[hdT]),workload.drawData.viewProjTransforms[hdT]);
-+                            colorTarget->hdSceneInvProjection=hlslpp::mul(correction,fbPair.hdInvProjection);
-+                        }
++                        const auto& hdData=workload.drawData;
 +                        colorTarget->hdSceneWorldLighting=fbPair.hdWorldLighting;
++                        colorTarget->hdSceneLightPosition=fbPair.hdLightPosition;
++                        if(hdT<hdData.modViewProjTransforms.size()) {
++                            const auto correction=hlslpp::mul(hlslpp::inverse(hdData.modViewProjTransforms[hdT]),hdData.viewProjTransforms[hdT]);
++                            colorTarget->hdSceneInvProjection=hlslpp::mul(correction,fbPair.hdInvProjection);
++                            if(processTransforms && fbPair.hdWorldLighting) {
++                                // Screen coverage favors background terrain over animated
++                                // character bones, which are not a camera reference.
++                                thread_local std::vector<float> coverage;
++                                coverage.assign(hdData.worldTransforms.size(),0.0f);
++                                for(uint32_t hp=0;hp<fbPair.projectionCount;++hp) {
++                                    const auto& hpj=fbPair.projections[hp];
++                                    if(hpj.type!=Projection::Type::Perspective || hpj.transformsIndex!=hdT)continue;
++                                    for(uint32_t hc=0;hc<hpj.gameCallCount;++hc) {
++                                        const auto& call=hpj.gameCalls[hc];
++                                        if(call.callDesc.hdGenerated || !call.callDesc.otherMode.zUpd())continue;
++                                        for(uint32_t face=0;face<call.callDesc.triangleCount;++face) {
++                                            uint32_t ids[3];float px[3],py[3];bool valid=true;
++                                            for(int k=0;k<3;++k) {
++                                                auto fi=call.meshDesc.faceIndicesStart+face*3+k;
++                                                if(fi>=hdData.faceIndices.size()){valid=false;break;}
++                                                ids[k]=hdData.faceIndices[fi];
++                                                if(ids[k]>=hdData.posTransformed.size()){valid=false;break;}
++                                                const auto& cp=hdData.posTransformed[ids[k]];
++                                                const float cw=std::max(std::abs(float(cp.w)),1e-4f);
++                                                px[k]=std::clamp(float(cp.x)/cw,-2.0f,2.0f);py[k]=std::clamp(float(cp.y)/cw,-2.0f,2.0f);
++                                            }
++                                            if(!valid)continue;
++                                            const float area=std::abs((px[1]-px[0])*(py[2]-py[0])-(px[2]-px[0])*(py[1]-py[0]));
++                                            if(!std::isfinite(area))continue;
++                                            for(int k=0;k<3;++k)if(ids[k]<hdData.worldIndices.size() && hdData.worldIndices[ids[k]]<coverage.size())coverage[hdData.worldIndices[ids[k]]]+=area;
++                                        }
++                                    }
++                                }
++                                auto dominant=std::max_element(coverage.begin(),coverage.end());
++                                if(dominant!=coverage.end() && *dominant>0) {
++                                    const auto matrix=uint32_t(dominant-coverage.begin());
++                                    if(matrix<hdData.lerpWorldTransforms.size())
++                                        colorTarget->hdSceneInvProjection=HD::interpolatedSceneInverse(fbPair.hdInvProjection,
++                                            hdData.viewProjTransforms[hdT],hdData.modViewProjTransforms[hdT],hdData.worldTransforms[matrix],hdData.lerpWorldTransforms[matrix]);
++                                }
++                            }
++                        }
++                        if(colorTarget->hdSceneWorldLighting)
++                            HD::makeSceneCameraRelative(colorTarget->hdSceneInvProjection,colorTarget->hdSceneLightPosition);
++                        colorTarget->hdScenePriority=fbPair.hdDepthPriority;
 +                        colorTarget->hdSceneValid=true;
 +                        ext.workloadGraphicsWorker->commandList->barriers(RenderBarrierStage::GRAPHICS,RenderTextureBarrier(snapshot.getResolvedTexture(),RenderTextureLayout::SHADER_READ));
 +                    }
@@ -1350,7 +1449,7 @@
                      // Transition the render targets in case the present queue will show them so it doesn't have to perform transitions.
                      if (colorTarget != nullptr && depthTarget != nullptr) {
                          RenderTextureBarrier textureBarriers[] = {
-@@ -1126,6 +1152,15 @@
+@@ -1126,6 +1196,17 @@
                      if (usingMSAA && (overrideTarget != nullptr) && (w == overrideTargetWorkload) && ((uint32_t)overrideTargetFbPairIndex == f)) {
                          overrideTarget->resize(ext.workloadGraphicsWorker, colorTarget->width, colorTarget->height);
                          overrideTarget->resolveFromTarget(ext.workloadGraphicsWorker, colorTarget, ext.shaderLibrary);
@@ -1359,14 +1458,16 @@
 +                        // CPU readback or synchronization beyond the color-frame fence.
 +                        overrideTarget->hdSceneDepth.swap(colorTarget->hdSceneDepth);
 +                        overrideTarget->hdSceneValid=colorTarget->hdSceneValid;
++                        overrideTarget->hdScenePriority=colorTarget->hdScenePriority;
 +                        overrideTarget->hdSceneInvProjection=colorTarget->hdSceneInvProjection;
 +                        overrideTarget->hdSceneDepthViewport=colorTarget->hdSceneDepthViewport;
 +                        overrideTarget->hdSceneWorldLighting=colorTarget->hdSceneWorldLighting;
++                        overrideTarget->hdSceneLightPosition=colorTarget->hdSceneLightPosition;
 +                        colorTarget->hdSceneValid=false;
                      }
  
                      const uint64_t writeTimestamp = fbManager.nextWriteTimestamp();
-@@ -1135,6 +1170,17 @@
+@@ -1135,6 +1216,17 @@
                          colorFb->lastWriteType = Framebuffer::Type::Color;
                          colorFb->lastWriteFmt = colorImg.fmt;
                          colorFb->lastWriteTimestamp = writeTimestamp;
@@ -1384,7 +1485,7 @@
                          depthFbRect = fbPair.drawDepthRect;
                      }
                      else {
-@@ -1173,6 +1219,10 @@
+@@ -1173,6 +1265,10 @@
              queryPool->queryResults();
              const uint64_t *frameTimestamps = queryPool->getResults();
              rendererGPUProfiler.log(double(frameTimestamps[1] - frameTimestamps[0]) / 1000000.0);
@@ -1414,16 +1515,17 @@
  
 --- a/src/render/rt64_render_target.cpp
 +++ b/src/render/rt64_render_target.cpp
-@@ -38,6 +38,8 @@
+@@ -38,6 +38,9 @@
      }
  
      void RenderTarget::releaseTextures() {
 +        hdSceneValid = false;
++        hdScenePriority = 0;
 +        hdSceneDepth.reset();
          textureView.reset();
          resolvedTextureView.reset();
          texture.reset();
-@@ -155,7 +157,7 @@
+@@ -155,7 +158,7 @@
          }
      }
      
@@ -1432,7 +1534,7 @@
          assert(worker != nullptr);
          assert(src != nullptr);
          assert(format != src->format);
-@@ -209,6 +211,7 @@
+@@ -209,6 +212,7 @@
  
          interop::RenderTargetCopyCB copyCB;
          copyCB.usesHDR = usesHDR;
@@ -1442,7 +1544,7 @@
          RenderViewport targetViewport = RenderViewport(float(left), float(top), float(right - left), float(bottom - top));
 --- a/src/render/rt64_render_target.h
 +++ b/src/render/rt64_render_target.h
-@@ -51,6 +51,14 @@
+@@ -51,6 +51,16 @@
          bool resolvedTextureDirty = false;
          bool usesHDR = false;
  
@@ -1450,14 +1552,16 @@
 +        // interpolated images. A shared live depth target may already be another frame.
 +        std::unique_ptr<RenderTarget> hdSceneDepth;
 +        hlslpp::float4x4 hdSceneInvProjection = hlslpp::float4x4::identity();
++        hlslpp::float3 hdSceneLightPosition = {0,0,0};
 +        hlslpp::float4 hdSceneDepthViewport = {1,1,1,0};
++        uint32_t hdScenePriority = 0;
 +        bool hdSceneValid = false;
 +        bool hdSceneWorldLighting = false;
 +
          RenderTarget(uint32_t addressForName, Framebuffer::Type type, const RenderMultisampling &multisampling, bool usesHDR);
          ~RenderTarget();
          void releaseTextures();
-@@ -61,7 +69,7 @@
+@@ -61,7 +71,7 @@
          void setupColorFramebuffer(RenderWorker *worker);
          void setupResolveFramebuffer(RenderWorker *worker);
          void setupDepthFramebuffer(RenderWorker *worker);
@@ -1543,30 +1647,30 @@
          RenderViewport viewport;
          RenderRect scissor;
          getViewportAndScissor(p.swapChain, *p.vi, p.resolutionScale, p.downsamplingScale, p.removeBlackBorders, viewport, scissor);
-@@ -83,6 +87,15 @@
+@@ -83,6 +87,14 @@
          pushConstants.videoResolution = computeHDSize(hlslpp::float2(p.vi->fbSize()), p.resolutionScale, p.downsamplingScale);
          pushConstants.textureResolution = { float(p.textureWidth), float(p.textureHeight) };
          pushConstants.gamma = p.vi->gamma();
-+        pushConstants.bloomStrength = HD::bloom.load();
-+        pushConstants.lightStrength = HD::lighting.load();
++        pushConstants.pointLightPosition=p.pointLightPosition;
 +        pushConstants.shadowStrength = HD::shadows.load();
 +        pushConstants.hasDepth = p.depthTexture ? ((p.worldLighting ? 2u : 1u) | ((HD::effectQuality.load() & 3u)<<2) | (uint32_t(std::clamp(HD::ao.load(),0.0f,1.0f)*255.0f)<<8)) : 0;
++        pushConstants.hasDepth|=(uint32_t(std::clamp(HD::lighting.load(),0.0f,1.0f)*255.0f)<<16) | (uint32_t(std::clamp(HD::bloom.load(),0.0f,1.0f)*255.0f)<<24);
 +        pushConstants.invProjection = p.invProjection;
 +        pushConstants.depthViewport = p.depthViewport;
 +        static_assert(sizeof(interop::VideoInterfaceCB) <= 128, "VI push constants exceed the portable minimum");
-+        static const auto start = std::chrono::steady_clock::now();
-+        pushConstants.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
++        static_assert(offsetof(interop::VideoInterfaceCB,pointLightPosition)==32,"VI light layout mismatch");
  
          // The rows before the VI's origin, which a console never shows, in the texture's coordinates: the shader draws them
          // as the origin's row (VIRenderer::RenderParams::rowsBeforeOrigin).
 --- a/src/render/rt64_vi_renderer.h
 +++ b/src/render/rt64_vi_renderer.h
-@@ -21,6 +21,10 @@
+@@ -21,6 +21,11 @@
              RenderDevice *device = nullptr;
              RenderCommandList *commandList = nullptr;
              RenderTexture *texture = nullptr;
 +            RenderTexture *depthTexture = nullptr;
 +            bool worldLighting = false;
++            hlslpp::float3 pointLightPosition = {0,0,0};
 +            hlslpp::float4x4 invProjection = hlslpp::float4x4::identity();
 +            hlslpp::float4 depthViewport = hlslpp::float4(0, 0, 1, 0);
              const RenderSwapChain *swapChain = nullptr;
@@ -1606,7 +1710,7 @@
      gammaCorrectedColor.rgb *= max(1.0f - outsideBorder.x - outsideBorder.y, 0.0f);
      gammaCorrectedColor.a = 1.0f;
      return gammaCorrectedColor;
-@@ -42,10 +44,132 @@
+@@ -42,10 +44,149 @@
      return SampleInput(uvTexspace / gConstants.textureResolution);
  }
  
@@ -1650,25 +1754,33 @@
 +    // Soft knee removes hard threshold rings around highlights.
 +    return c * smoothstep(0.35f, 0.75f, luminance);
 +}
++// Fit across several native-pixel widths, rather than differentiating N64
++// depth quantization at sub-native HD pixels. Reject only discontinuous edges.
++float3 StableDifference(float3 low,float3 center,float3 high) {
++    float3 a=center-low,b=high-center;
++    float aa=dot(a,a),bb=dot(b,b);
++    return max(aa,bb)<max(min(aa,bb),1e-10f)*9.0f && dot(a,b)>0 ? (a+b)*0.5f : (aa<bb?a:b);
++}
 +float4 Effects(float2 uv, float4 color) {
 +    const float2 texel = 1.0f / gConstants.textureResolution;
 +    const uint depthMode=gConstants.hasDepth & 3;
 +    const uint quality=(gConstants.hasDepth>>2)&3;
 +    const float aoStrength=float((gConstants.hasDepth>>8)&255)/255.0f;
++    const float lightStrength=float((gConstants.hasDepth>>16)&255)/255.0f;
++    const float bloomStrength=float((gConstants.hasDepth>>24)&255)/255.0f;
 +    const int bloomSamples=quality==0?4:(quality==1?8:16);
 +    const int shadowSamples=quality==0?2:(quality==1?4:8);
-+    if (depthMode != 0 && (gConstants.lightStrength > 0 || gConstants.shadowStrength > 0 || aoStrength > 0)) {
++    if (depthMode != 0 && (lightStrength > 0 || gConstants.shadowStrength > 0 || aoStrength > 0)) {
 +        float z = ReadDepth(uv);
 +        if (z > 0.0f && z < 0.99999f) {
 +            float3 p = ViewPosition(uv);
-+            const float2 stepUV = texel * 2.0f;
++            const float2 stepUV = texel * clamp(gConstants.videoResolution.y/240.0f*3.0f,3.0f,20.0f);
 +            float3 left = ViewPosition(uv - float2(stepUV.x, 0));
 +            float3 right = ViewPosition(uv + float2(stepUV.x, 0));
 +            float3 up = ViewPosition(uv - float2(0, stepUV.y));
 +            float3 down = ViewPosition(uv + float2(0, stepUV.y));
-+            // The shorter difference avoids normals spanning an occlusion edge.
-+            float3 dx = abs(left.z-p.z) < abs(right.z-p.z) ? p-left : right-p;
-+            float3 dy = abs(up.z-p.z) < abs(down.z-p.z) ? p-up : down-p;
++            float3 dx=StableDifference(left,p,right);
++            float3 dy=StableDifference(up,p,down);
 +            float3 n = cross(dx, dy);
 +            float n2 = dot(n,n);
 +            if (n2 > 1e-12f && isfinite(n2) && all(isfinite(p)) && all(isfinite(n))) {
@@ -1676,7 +1788,7 @@
 +                float3 toEye = float3(0,0,1);
 +                if (depthMode == 2) {
 +                    float4 camera = mul(gConstants.invProjection, float4(0,0,1,0));
-+                    toEye = normalize(camera.xyz/camera.w-p);
++                    if(abs(camera.w)>1e-7f)toEye = normalize(camera.xyz/camera.w-p);
 +                }
 +                if (dot(n,toEye) < 0) n = -n;
 +                // Reuse the normal reconstruction's four neighbors for inexpensive
@@ -1691,17 +1803,26 @@
 +                    }
 +                    color.rgb*=1-aoStrength*saturate(ao*0.65f)*0.55f;
 +                }
-+                float3 light = depthMode == 2
-+                    ? normalize(float3(-0.45f+0.20f*sin(gConstants.time*0.14f),0.30f,0.80f))
-+                    : normalize(float3(-0.45f+0.20f*sin(gConstants.time*0.14f),0.65f,0.75f));
-+                float diffuse = saturate(dot(n, light));
-+                float factor = 1.0f + gConstants.lightStrength * (diffuse - 0.45f) * 0.65f;
-+                color.rgb *= factor * lerp(float3(1,1,1), float3(1.04f,1.01f,0.96f), gConstants.lightStrength*diffuse);
++                float3 light=depthMode==2?normalize(float3(-0.45f,0.30f,0.80f)):normalize(float3(-0.45f,0.65f,0.75f));
++                float diffuse=saturate(dot(n,light));
++                float fill=0;
++                if(depthMode==2) {
++                    float3 delta=gConstants.pointLightPosition-p;
++                    float distance2=dot(delta,delta);
++                    fill=saturate(dot(n,delta*rsqrt(max(distance2,0.01f))))*pow(saturate(1-distance2/49.0f),2.0f);
++                }
++                // Fixed world key light plus a soft, player-following local fill.
++                // No time-based sun sweep: standing still does not pulse the scene.
++                float factor=1+lightStrength*((diffuse-0.45f)*0.35f+fill*0.75f);
++                color.rgb*=factor*lerp(float3(1,1,1),float3(1.04f,1.01f,0.96f),lightStrength*fill);
 +                if (gConstants.shadowStrength > 0) {
 +                    float occlusion = 0;
++                    float2 screenLight=float2(dot(light,normalize(dx)),dot(light,normalize(dy)));
++                    screenLight/=max(length(screenLight),0.01f);
 +                    [loop] for (int i=1; i<=shadowSamples; ++i) {
-+                        float2 offset = light.xy * texel * (float(i)*20.0f/float(shadowSamples));
++                        float2 offset = screenLight * texel * (float(i)*20.0f/float(shadowSamples));
 +                        float3 q = ViewPosition(uv + offset);
++                        if(!all(isfinite(q)))continue;
 +                        float gap = dot(q-p, toEye);
 +                        float weight = saturate(1.0f-length(q-p)/1.25f);
 +                        occlusion += smoothstep(0.025f,0.10f,gap) * weight;
@@ -1711,7 +1832,7 @@
 +            }
 +        }
 +    }
-+    if (gConstants.bloomStrength > 0 && depthMode != 0) {
++    if (bloomStrength > 0 && depthMode != 0) {
 +        float3 glow = 0;
 +        float weights = 0;
 +        // A two-dimensional Gaussian disk, with radius tied to image height rather than a cross of scanline taps.
@@ -1724,7 +1845,7 @@
 +        }
 +        float3 sceneLinear = max(color.rgb,0.0f);
 +        sceneLinear *= sceneLinear;
-+        sceneLinear += glow/max(weights,1e-6f) * gConstants.bloomStrength * 1.6f;
++        sceneLinear += glow/max(weights,1e-6f) * bloomStrength * 1.6f;
 +        color.rgb = sqrt(max(sceneLinear,0.0f));
 +    }
 +    return color;
@@ -1754,14 +1875,13 @@
  };
 --- a/src/shared/rt64_video_interface.h
 +++ b/src/shared/rt64_video_interface.h
-@@ -14,6 +14,13 @@
+@@ -14,6 +14,12 @@
          float2 videoResolution;
          float2 textureResolution;
          float gamma;
-+        float bloomStrength;
-+        float lightStrength;
 +        float shadowStrength;
-+        float time;
++        float3 pointLightPosition;
++        // Depth mode/quality/AO plus 8-bit light and bloom strengths, keeping 128 bytes.
 +        uint hasDepth;
 +        float4x4 invProjection;
 +        float4 depthViewport;
