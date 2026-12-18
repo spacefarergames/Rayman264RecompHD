@@ -9,7 +9,11 @@ if (-not (Test-Path -LiteralPath "$Upscayl\bin\upscayl-bin.exe")) { throw 'Upsca
 if ($GameDirectory -and -not (Test-Path -LiteralPath "$GameDirectory\Rayman2Recompiled.exe")) { throw 'GameDirectory must contain the built game' }
 New-Item -ItemType Directory -Force -Path "$Destination\tools", "$Destination\upscayl\bin", "$Destination\upscayl\models" | Out-Null
 Copy-Item -LiteralPath "$PSScriptRoot\hd_textures.py" -Destination "$Destination\tools"
-Copy-Item -Path "$Upscayl\bin\*" -Destination "$Destination\upscayl\bin"
+foreach ($backendFile in @('upscayl-bin.exe', 'vcomp140.dll')) {
+    if (Test-Path -LiteralPath "$Upscayl\bin\$backendFile") {
+        Copy-Item -LiteralPath "$Upscayl\bin\$backendFile" -Destination "$Destination\upscayl\bin"
+    }
+}
 Copy-Item -Path "$Upscayl\models\upscayl-lite-4x.*" -Destination "$Destination\upscayl\models"
 if ($GameDirectory) {
     Copy-Item -LiteralPath "$GameDirectory\Rayman2Recompiled.exe" -Destination $Destination -Force
