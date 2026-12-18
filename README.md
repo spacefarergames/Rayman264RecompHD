@@ -1,57 +1,64 @@
-# Rayman 2: Recompiled
+<p align="center"><img src="assets/rayman2-logo.png" width="420" alt="Rayman 2"></p>
+<h1 align="center">HD RECOMP · 1.0</h1>
+<p align="center"><b>SPACEFARER RETRO REMASTERS</b><br>A native PC adventure with automatic HD textures and living environments.</p>
+<p align="center"><a href="https://github.com/spacefarergames/Rayman264RecompHD/releases/latest"><img alt="Download Windows" src="https://img.shields.io/badge/DOWNLOAD-Windows_x64-f2b535?style=for-the-badge"></a></p>
 
-> **Made with AI.** Almost all of the code, documentation and tests in this repo were written by AI agents
-> (Claude), directed and play-tested by a person. None of it is offered to the upstream projects it builds on, which
-> don't take AI-written code.
+![HD menu artwork](assets/menu-background.png)
 
-A native PC port of the N64 *Rayman 2: The Great Escape* (USA), made by static recompilation
-([N64Recomp](https://github.com/N64Recomp/N64Recomp) + [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime) +
-[RT64](https://github.com/rt64/rt64), with [RecompFrontend](https://github.com/N64Recomp/RecompFrontend)'s launcher
-and menus): the game's own MIPS code translated to C and run natively, with RT64 drawing it. There is no
-decompilation of this game: its functions are found in the ROM's code by `tools/gen_syms.py`. It is not an emulator.
+An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters © Ubisoft. Independent of Ubisoft and the upstream projects.
 
-The repo holds no ROM, no asset from the game and no data extracted from it: you supply your own ROM, and nothing in
-git or CI is made from one except the function names, addresses and sizes in `syms/`.
+## Download and play
 
-**Status:** released for Windows and Linux (`releases/`). The desktop build boots through the logos and the intro
-story, plays a new game into the Woods of Light, and loads and draws every level of the game's table, the pause menu
-and the world map's save prompt with them, with sound, Controller Pak saves, and keyboard and gamepad input. The game
-hasn't been played from start to end yet. The same game plays in a browser through WebGPU, at
-[n64hub.com/rayman-2](https://n64hub.com/rayman-2/) (`docs/web.md`).
+1. Get **Rayman264RecompHD-1.0.0-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
+2. Extract the entire folder into a writable location. Run **Rayman2Recompiled.exe**.
+3. Select your own **Rayman 2: The Great Escape (USA)** ROM, then play.
 
-## The ROM
+No ROM or generated game texture cache is included. Supported image: big-endian `.z64`, 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
 
-*Rayman 2: The Great Escape* (USA), as a big-endian `.z64` of 32 MiB with SHA-1
-`50558356b059ad3fbaf5fe95380512b9dceaaf52`. Other regions and revisions are not supported.
+Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. First visits show original textures while the cache fills; later visits reuse completed textures. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
 
-## Building
+## Features
 
-You need that ROM at `roms/rayman2.us.z64`. On Windows: LLVM's clang-cl, CMake 3.31 and Ninja, and a clang
-with a MIPS backend plus ld.lld for `patches/`. On Linux: `clang lld libsdl2-dev libgtk-3-dev libfreetype-dev`, CMake
-3.31 and Ninja.
+| Feature | Behavior |
+|---|---|
+| HD textures | Bounded capture queue, Lite worker, incremental replacements, original alpha masks |
+| 2D assets | Text, HUD, logos and stable CPU-rendered boot screens |
+| Grass | Texture colors, randomized curved blades, gentle wind, reactive bending and anchored roots |
+| Foliage | Leaves on reviewed leafy surfaces; slow forest motes, including Fairy Glade |
+| Lighting | Screen-space lighting, bloom, contact shadows and AO with quality controls |
+| Water | Ripples, glints and view-dependent sky/canopy environment reflections |
+| Presentation | HD artwork, animated launcher, blurred panels and 1.0 branding |
+| Timing/audio | Native attract-demo pacing, continuous resampling and selectable buffering |
 
-From the repo's root in a bash shell:
+## Screenshots
 
-```sh
-git -c core.longpaths=true submodule update --init --recursive   # paths past Windows' 260 characters
-bash tools/recompile.sh -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl   # the game's code as C
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-      -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl \
-      -DPATCHES_C_COMPILER=<MIPS clang> -DPATCHES_LD=<ld.lld>
-ninja -C build Rayman2Recompiled
-```
+Native Windows renderer exports. Texture coverage increases as you play.
 
-With [ccache](https://ccache.dev) on `PATH` every compile goes through it, so a new build dir or another checkout
-of the same code compiles only what changed since the last build on that computer (CMakeLists.txt says how).
+![Reactive grass and water](docs/screenshots/woods.jpg)
+![Fairy Glade foliage and atmosphere](docs/screenshots/fairy-glade.jpg)
 
-On Linux the same lines take `clang` and `clang++` in place of `clang-cl`, and the system's `clang` and `ld.lld` for
-`patches/`. `tools/recompile.sh` builds N64Recomp from the submodule the first time, then translates the game. Run
-`build/Rayman2Recompiled` (`.exe` on Windows) from the repo's root, pick the ROM with Load ROM, then Start Game.
-`tools/release.sh`'s header says how a release is built.
+## Settings
 
-`syms/` is written from the ROM by `tools/gen_syms.py` (its header says how; it needs spimdisasm and n64sym's
-signatures). Only a change to how it finds functions needs it again.
+Defaults: **60 FPS**, **Balanced effects**, **2× MSAA**, **Background** upscaling. Graphics controls lighting, bloom, AO, shadows, water, grass, leaves, particles, capture and GPU budget. Sound offers Low, Balanced and Stable buffering.
 
-## License
+- **Background:** small jobs with cooldowns; completed textures appear during play. Default.
+- **Fast:** more throughput and GPU contention.
+- **After Play:** defer AI GPU work until the game closes.
 
-GPL-3.0 (`LICENSE`), as the recompilations it follows.
+For more headroom, choose Performance effects, lower grass density or resolution, or use After Play. Stable audio buffering adds latency to tolerate scheduling delays. Background throttling is best effort, not a hardware GPU limit.
+
+## Scope and limitations
+
+Lighting, AO and contact shadows use visible screen-space depth. Water approximates sky and canopy; it does not mirror offscreen objects or Rayman. Vegetation uses reviewed textures and suitable geometry. Whole-screen replacements accept stable CPU-rendered screens; 3D transitions remain live to prevent stale overlays. No complete start-to-finish playthrough has been performed. Include the level, GPU and settings in issue reports.
+
+## Build
+
+`git clone --recursive https://github.com/spacefarergames/Rayman264RecompHD.git`
+
+See [upstream build guide](docs/upstream-readme.md), [runtime patches](runtime-patches/README.md) and [HD pipeline](docs/hd-textures.md). Requires a supported local ROM and upstream toolchains. CMake defaults to normal ROM import. Generated outputs and ROM files are ignored by Git.
+
+## Credits
+
+Thanks to [n64hub](https://github.com/n64hub/rayman-2-recomp), [N64Recomp](https://github.com/N64Recomp/N64Recomp), [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime), [RT64](https://github.com/rt64/rt64), [RecompFrontend](https://github.com/N64Recomp/RecompFrontend) and [Upscayl](https://github.com/upscayl/upscayl). This fork was developed with AI assistance. Upstream also documents AI-assisted development. No upstream endorsement is implied.
+
+Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). Generated game textures stay on the player's machine.

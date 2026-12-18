@@ -1,0 +1,18 @@
+--- a/recompui/src/renderer/rt64_render_context.cpp
++++ b/recompui/src/renderer/rt64_render_context.cpp
+@@ -562,7 +562,14 @@
+         }
+ 
+         if (!replacement_directories.empty()) {
+-            app->textureCache->loadReplacementDirectories(replacement_directories);
++            const bool loaded = app->textureCache->loadReplacementDirectories(replacement_directories);
++            if (hd_available) {
++                size_t resolved = 0;
++                for (const auto& paths : app->textureCache->textureMap.replacementMap.fileSystemResolvedPaths) {
++                    resolved += paths.size();
++                }
++                fprintf(stderr, "HD: replacement databases %s (%zu resolved textures)\n", loaded ? "loaded" : "failed", resolved);
++            }
+         }
+         else {
+             app->textureCache->clearReplacementDirectories();

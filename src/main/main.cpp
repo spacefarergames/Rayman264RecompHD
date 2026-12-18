@@ -4,6 +4,8 @@
 
 #include <cstdio>
 #include "crash_report.h"
+#include "hd_textures.h"
+#include "common/rt64_hd_effects.h"
 #include <cstring>
 #include <cassert>
 #include <vector>
@@ -59,12 +61,13 @@
 #include "SDL_syswm.h"
 #endif
 
+#include "audio_resampler.h"
 #include "icon_bytes.h"
 #if defined(__linux__)
 #include "window_icon_bmp.h"
 #endif
 
-const std::string version_string = "0.1.23";
+const std::string version_string = "1.0.0";
 
 template<typename... Ts>
 void exit_error(const char* str, Ts ...args) {
@@ -165,19 +168,15 @@ void update_gfx(void*) {
     recompinput::handle_events();
 }
 
-static SDL_AudioCVT audio_convert;
+static r2::AudioResampler audio_resampler;
 static SDL_AudioDeviceID audio_device = 0;
+static bool audio_primed = false;
 
 // Samples come in at the game's rate and go out at the device's, both stereo floats.
 static uint32_t sample_rate = 48000;
 static uint32_t output_sample_rate = 48000;
 constexpr uint32_t input_channels = 2;
 static uint32_t output_channels = 2;
-
-// A few frames of each buffer are repeated at the start of the next, so the resampler has context across buffers,
-// and the frames they turn into are dropped again.
-constexpr uint32_t duplicated_input_frames = 4;
-static uint32_t discarded_output_frames;
 
 constexpr uint32_t bytes_per_frame = input_channels * sizeof(float);
 
@@ -203,63 +202,48 @@ static void queue_audio(const float* samples, uint32_t byte_count) {
 #endif
 
 void queue_samples(int16_t* audio_data, size_t sample_count) {
-    static std::vector<float> swap_buffer;
-    static std::array<float, duplicated_input_frames * input_channels> duplicated_sample_buffer;
-
-    size_t resampled_sample_count = sample_count + duplicated_input_frames * input_channels;
-    size_t max_sample_count = std::max(resampled_sample_count, resampled_sample_count * audio_convert.len_mult);
-    if (max_sample_count > swap_buffer.size()) {
-        swap_buffer.resize(max_sample_count);
-    }
-
-    for (size_t i = 0; i < duplicated_input_frames * input_channels; i++) {
-        swap_buffer[i] = duplicated_sample_buffer[i];
-    }
-
-    // The game's samples are 16-bit, its channels in order; the Sound tab's main volume scales them.
-    float cur_main_volume = recompui::config::sound::get_main_volume() / 100.0f;
-    for (size_t i = 0; i < sample_count; i += input_channels) {
-        swap_buffer[i + 0 + duplicated_input_frames * input_channels] = audio_data[i + 0] * (1.0f / 32768.0f) * cur_main_volume;
-        swap_buffer[i + 1 + duplicated_input_frames * input_channels] = audio_data[i + 1] * (1.0f / 32768.0f) * cur_main_volume;
-    }
-
-    assert(sample_count > duplicated_input_frames * input_channels);
-    for (size_t i = 0; i < duplicated_input_frames * input_channels; i++) {
-        duplicated_sample_buffer[i] = swap_buffer[i + sample_count];
-    }
-
-    audio_convert.buf = reinterpret_cast<Uint8*>(swap_buffer.data());
-    audio_convert.len = (sample_count + duplicated_input_frames * input_channels) * sizeof(swap_buffer[0]);
-
-    if (SDL_ConvertAudio(&audio_convert) < 0) {
-        printf("Error using SDL audio converter: %s\n", SDL_GetError());
-        throw std::runtime_error("Error using SDL audio converter");
-    }
-
+    static std::vector<float> input,output;
+    if(!sample_count || sample_count%input_channels) return;
+    input.resize(sample_count);
+    const float volume=recompui::config::sound::get_main_volume()/100.0f;
+    for(size_t i=0;i<sample_count;++i) input[i]=float(audio_data[i])*(volume/32768.0f);
+    audio_resampler.put(input.data(),input.size(),output);
+    if(output.empty())return;
     uint64_t cur_queued_microseconds = get_queued_audio_bytes() / (output_channels * sizeof(float)) * 1000000 / output_sample_rate;
-    uint32_t num_bytes_to_queue = audio_convert.len_cvt - output_channels * discarded_output_frames * sizeof(swap_buffer[0]);
-    float* samples_to_queue = swap_buffer.data() + output_channels * discarded_output_frames / 2;
+    uint32_t num_bytes_to_queue=uint32_t(output.size()*sizeof(float));
+    float* samples_to_queue=output.data();
 
-    // With more than 100 ms queued (the window was dragged, a slow boot), drop samples to catch up, whole frames only:
-    // SDL's queue is a byte stream, so a part of one would put every sample queued after it out of step, read as noise.
-    uint32_t skip_factor = cur_queued_microseconds / 100000;
-    if (skip_factor != 0) {
-        uint32_t skip_ratio = 1 << skip_factor;
-        uint32_t output_frame_bytes = output_channels * sizeof(swap_buffer[0]);
-        num_bytes_to_queue = num_bytes_to_queue / skip_ratio / output_frame_bytes * output_frame_bytes;
-        for (size_t i = 0; i < num_bytes_to_queue / (output_channels * sizeof(swap_buffer[0])); i++) {
-            samples_to_queue[2 * i + 0] = samples_to_queue[2 * skip_ratio * i + 0];
-            samples_to_queue[2 * i + 1] = samples_to_queue[2 * skip_ratio * i + 1];
-        }
+    // Never decimate arbitrary samples to catch up: that changes pitch and
+    // introduces discontinuities. A genuinely stale queue is reset with a ramp.
+#ifndef __EMSCRIPTEN__
+    static uint64_t underruns=0;
+    if(cur_queued_microseconds>250000) {
+        SDL_PauseAudioDevice(audio_device,1);SDL_ClearQueuedAudio(audio_device);audio_primed=false;
+        cur_queued_microseconds=0;
     }
-
+    if(cur_queued_microseconds==0 && audio_primed) {
+        ++underruns;
+        if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")) fprintf(stderr,"Audio: underrun recovery %llu\n",(unsigned long long)underruns);
+        SDL_PauseAudioDevice(audio_device,1);audio_primed=false;
+    }
+    if(!audio_primed && cur_queued_microseconds==0) {
+        const size_t frames=num_bytes_to_queue/(output_channels*sizeof(float));
+        const size_t ramp=std::min<size_t>(frames,output_sample_rate/200);
+        for(size_t f=0;f<ramp;++f) for(uint32_t c=0;c<output_channels;++c) samples_to_queue[f*output_channels+c]*=float(f)/std::max<size_t>(ramp,1);
+    }
+#endif
     queue_audio(samples_to_queue, num_bytes_to_queue);
+#ifndef __EMSCRIPTEN__
+    if(!audio_primed && get_queued_audio_bytes()>=uint64_t(output_sample_rate)*output_channels*sizeof(float)*RT64::HD::audioBufferMs.load()/1000) {
+        SDL_PauseAudioDevice(audio_device,0);audio_primed=true;
+    }
+#endif
 }
 
 // What osAiGetLength reads: the frames queued, less a retrace's worth, so that the game makes enough to cover a late
 // one.
 size_t get_frames_remaining() {
-    constexpr float buffer_offset_frames = 1.0f;
+    const float buffer_offset_frames = float(RT64::HD::audioBufferMs.load())*60.0f/1000.0f;
     uint64_t buffered_byte_count = get_queued_audio_bytes();
     buffered_byte_count = buffered_byte_count * 2 * sample_rate / output_sample_rate / output_channels;
     uint32_t frames_per_vi = (sample_rate / 60);
@@ -273,11 +257,12 @@ size_t get_frames_remaining() {
 }
 
 void update_audio_converter() {
-    if (SDL_BuildAudioCVT(&audio_convert, AUDIO_F32, input_channels, sample_rate, AUDIO_F32, output_channels, output_sample_rate) < 0) {
-        printf("Error creating SDL audio converter: %s\n", SDL_GetError());
-        throw std::runtime_error("Error creating SDL audio converter");
+    if(audio_resampler.reset(sample_rate,output_sample_rate,output_channels)) {
+        audio_primed=false;
+#ifndef __EMSCRIPTEN__
+        if(audio_device) {SDL_PauseAudioDevice(audio_device,1);SDL_ClearQueuedAudio(audio_device);}
+#endif
     }
-    discarded_output_frames = duplicated_input_frames * output_sample_rate / sample_rate;
 }
 
 void set_frequency(uint32_t freq) {
@@ -286,6 +271,7 @@ void set_frequency(uint32_t freq) {
 }
 
 void reset_audio(uint32_t output_freq) {
+    audio_primed=false;
 #ifdef __EMSCRIPTEN__
     output_freq = n64recomp_browser::audio::open(output_channels);
 #else
@@ -294,7 +280,7 @@ void reset_audio(uint32_t output_freq) {
         .format = AUDIO_F32,
         .channels = (Uint8)output_channels,
         .silence = 0,
-        .samples = 0x100, // small, for the latency of SDL's own buffering
+        .samples = 0x200, // 10.7 ms at 48 kHz; the queue maintains a separate reserve
         .padding = 0,
         .size = 0,
         .callback = nullptr,
@@ -310,7 +296,7 @@ void reset_audio(uint32_t output_freq) {
         ultramodern::error_handling::message_box(message.c_str());
         exit_error("SDL error opening audio device: %s\n", SDL_GetError());
     }
-    SDL_PauseAudioDevice(audio_device, 0);
+    // Start after the first reserve is queued; opening starts the device paused.
 #endif
 
     output_sample_rate = output_freq;
@@ -415,6 +401,8 @@ static bool get_n64_input(int player_index, uint16_t* buttons_out, float* x_out,
         double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         static size_t next_level = 0;
         if (next_level < level_script.size() && level_script[next_level].at <= now) {
+            // On resume, skip expired test transitions instead of starting several loads at once.
+            while (next_level + 1 < level_script.size() && level_script[next_level + 1].at <= now) ++next_level;
             uint8_t* rdram = game_rdram;
             const std::string& level = level_script[next_level++].level;
             for (int i = 0; i < 30; i++) {
@@ -477,7 +465,7 @@ void on_launcher_update(recompui::LauncherMenu*) {
 
 void on_launcher_init(recompui::LauncherMenu* menu) {
     const recomp::GameEntry& game = supported_games[0];
-    auto game_options_menu = menu->init_game_options_menu(game.game_id, game.mod_game_id, game.display_name, game.thumbnail_bytes);
+    auto game_options_menu = menu->init_game_options_menu(game.game_id, game.mod_game_id, game.display_name, game.thumbnail_bytes, recompui::GameOptionsMenuLayout::Left);
     game_options_menu->add_default_options();
 }
 
@@ -567,6 +555,8 @@ int main(int argc, char** argv) {
     crash_report::install(recompui::file::get_app_folder_path(),
         std::string{ r2::program_name } + " v" + version_string);
 
+    hd_textures::start_bundled_worker(recompui::file::get_app_folder_path());
+
     SDL_InitSubSystem(SDL_INIT_AUDIO);
     reset_audio(48000);
 
@@ -583,6 +573,19 @@ int main(int argc, char** argv) {
     for (const auto& game : supported_games) {
         recomp::register_game(game);
     }
+
+#if defined(_WIN32) && defined(R2_EMBEDDED_ROM)
+    // RCDATA remains mapped in the executable for the entire process lifetime.
+    HMODULE module=GetModuleHandleW(nullptr);
+    HRSRC image=FindResourceW(module,L"RAYMAN2_ROM",MAKEINTRESOURCEW(10));
+    HGLOBAL loaded=image?LoadResource(module,image):nullptr;
+    const auto* bytes=loaded?static_cast<const uint8_t*>(LockResource(loaded)):nullptr;
+    const DWORD size=image?SizeofResource(module,image):0;
+    if(!bytes || !recomp::register_embedded_rom(supported_games[0].game_id,{bytes,size})) {
+        throw std::runtime_error("The embedded Rayman 2 image is missing or does not match the supported game.");
+    }
+    fprintf(stderr,"Embedded Rayman 2 image validated (%lu bytes)\n",static_cast<unsigned long>(size));
+#endif
 
     recompui::register_ui_exports();
 
@@ -636,7 +639,7 @@ int main(int argc, char** argv) {
     };
 
     ultramodern::events::callbacks_t thread_callbacks{
-        .vi_callback = recompinput::update_rumble,
+        .vi_callback = [] { recompinput::update_rumble();if(game_rdram) {uint8_t* rdram=game_rdram;RT64::HD::gameplay=MEM_BU(0,(gpr)(int32_t)0x800E5D43)==9;} },
         .gfx_init_callback = nullptr,
     };
 

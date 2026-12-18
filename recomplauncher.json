@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Rayman 2: Recompiled",
-  "repo": "n64hub/rayman-2-recomp",
+  "name": "Rayman 2: HD Recomp",
+  "repo": "spacefarergames/Rayman264RecompHD",
   "start": {
     "program": [
       "Rayman2Recompiled.exe",

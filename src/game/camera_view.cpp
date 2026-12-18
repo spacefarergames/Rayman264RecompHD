@@ -38,6 +38,7 @@
 #include <utility>
 
 #include "recomp.h"
+#include "common/rt64_hd_effects.h"
 
 // A slot of 0x40 bytes a viewport, at the top of the extra RAM the patches are linked into (patches/patches.ld ends
 // them below it), under 16 MB, where RT64 reads without its extended RDRAM.
@@ -188,6 +189,27 @@ extern "C" gpr r2_camera_view(uint8_t* rdram, gpr viewport, gpr end) {
     }
     s.last = view;
     s.tested = true;
+
+    // Snapshot the same held view used by this display list, for native terrain effects.
+    RT64::HD::Camera hdCamera;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) hdCamera.view[i * 4 + j] = view.r[i][j];
+        hdCamera.view[12 + i] = view.t[i];
+    }
+    hdCamera.view[15] = 1.0f;
+    hdCamera.playing = MEM_BU(0, (gpr)(int32_t)0x800E5D43) == 9;
+    auto valid = [](uint32_t p) { return p >= 0x80000000u && p < 0x807FFE00u && (p & 3) == 0; };
+    uint32_t spo = MEM_W(0, (gpr)(int32_t)0x800E5FF8);
+    if (valid(spo)) {
+        uint32_t engine = MEM_W(4, (gpr)(int32_t)spo);
+        uint32_t cine = valid(engine) ? MEM_W(0x10, (gpr)(int32_t)engine) : 0;
+        if (valid(cine)) for (int i = 0; i < 3; ++i) hdCamera.player[i] = load_f32(rdram, (gpr)(int32_t)(cine + 0xD8 + 7 * 12 + i * 4));
+        else hdCamera.playing = false;
+    } else hdCamera.playing = false;
+    float hdInverse[3][3], hdEye[3];
+    hdCamera.playing = hdCamera.playing && camera_axes(view, hdInverse, hdEye);
+    for (float value : hdCamera.player) hdCamera.playing = hdCamera.playing && std::isfinite(value);
+    RT64::HD::publishCamera(((uint32_t)viewport + 0x48) & 0xFFFFFF, hdCamera);
 
     // The identity, or turned half round about z.
     const gpr matrix = (gpr)(int32_t)s.address;

@@ -1,0 +1,2 @@
+# Patch context must preserve upstream whitespace and use LF for git apply.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

@@ -1,0 +1,91 @@
+--- a/recompui/include/recompui/renderer.h
++++ b/recompui/include/recompui/renderer.h
+@@ -2,6 +2,7 @@
+ 
+ #include <unordered_set>
+ #include <filesystem>
++#include <chrono>
+ 
+ #include "common/rt64_user_configuration.h"
+ #include "ultramodern/renderer_context.hpp"
+@@ -39,6 +40,11 @@
+             std::unordered_set<std::string> secondary_disabled_texture_packs;
+             uint32_t last_refresh_rate = 0;
+ 
++            std::filesystem::path hd_root;
++            std::filesystem::file_time_type hd_manifest_time{};
++            std::chrono::steady_clock::time_point hd_next_check{};
++            bool hd_initialized = false;
++            bool hd_available = false;
+             void check_texture_pack_actions();
+             void check_refresh_rate_changes();
+         };
+--- a/recompui/src/renderer/rt64_render_context.cpp
++++ b/recompui/src/renderer/rt64_render_context.cpp
+@@ -2,6 +2,7 @@
+ #include <cstring>
+ #include <variant>
+ #include <algorithm>
++#include <cstdlib>
+ 
+ #include "hle/rt64_application.h"
+ #include "rt64_render_hooks.h"
+@@ -421,6 +422,45 @@
+ 
+ void renderer::RT64Context::check_texture_pack_actions() {
+     bool packs_changed = false;
++#ifndef __EMSCRIPTEN__
++    // The launcher owns the worker. All RT64 state changes stay on the graphics thread.
++    if (!hd_initialized) {
++        hd_initialized = true;
++        if (const auto* root =
++#ifdef _WIN32
++            _wgetenv(L"RAYMAN2_HD_ROOT")
++#else
++            std::getenv("RAYMAN2_HD_ROOT")
++#endif
++        ) {
++#ifdef _WIN32
++            hd_root = root;
++#else
++            hd_root = std::filesystem::u8path(root);
++#endif
++            std::error_code ec;
++            std::filesystem::create_directories(hd_root / "dump", ec);
++            if (!ec) {
++                app->state->dumpingTexturesDirectory = hd_root / "dump";
++            }
++            else {
++                fprintf(stderr, "HD: cannot create texture dump directory: %s\n", ec.message().c_str());
++            }
++        }
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (!hd_root.empty() && now >= hd_next_check) {
++        hd_next_check = now + std::chrono::seconds(5);
++        std::error_code ec;
++        const auto stamp = std::filesystem::last_write_time(hd_root / "pack" / "rt64.json", ec);
++        const bool available = !ec;
++        if (available != hd_available || (available && stamp != hd_manifest_time)) {
++            hd_available = available;
++            hd_manifest_time = stamp;
++            packs_changed = true;
++        }
++    }
++#endif
+     TexturePackAction cur_action;
+     while (texture_pack_action_queue.try_dequeue(cur_action)) {
+         std::visit(overloaded{
+@@ -465,7 +495,11 @@
+ 
+         // Build the path list from the sorted mod list.
+         std::vector<RT64::ReplacementDirectory> replacement_directories;
+-        replacement_directories.reserve(enabled_texture_packs.size());
++        replacement_directories.reserve(enabled_texture_packs.size() + 1);
++        // RT64 resolves later directories first. Explicit mods override generated HD.
++        if (hd_available) {
++            replacement_directories.emplace_back(RT64::ReplacementDirectory(hd_root / "pack"));
++        }
+         for (const std::string &mod_id : sorted_texture_packs) {
+             replacement_directories.emplace_back(RT64::ReplacementDirectory(recomp::mods::get_mod_filename(mod_id)));
+         }

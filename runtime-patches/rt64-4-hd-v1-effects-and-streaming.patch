@@ -1,0 +1,1699 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -180,7 +180,16 @@
+ # that includes it. -MF only preprocesses, so the compile is a second command. Other generators (Visual Studio, Xcode)
+ # rebuild a shader only when its own file changes.
+ function(add_dxc_command OUTPUT FILENAME)
+-    if (CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
++    if (WIN32 AND CMAKE_SOURCE_DIR MATCHES " ")
++        # DXC emits unescaped spaces in Make depfiles on Windows. Ninja reads each
++        # path fragment as a missing file and otherwise recompiles every shader forever.
++        # Track shader include files explicitly for workspaces with spaces.
++        file(GLOB_RECURSE RT64_SHADER_INCLUDES CONFIGURE_DEPENDS
++            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src/shaders/*.hlsli" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/src/shared/*.h")
++        add_custom_command(OUTPUT ${OUTPUT}
++            COMMAND ${DXC} ${ARGN} ${FILENAME} /Fo ${OUTPUT}
++            DEPENDS ${FILENAME} ${RT64_SHADER_INCLUDES})
++    elseif (CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+         add_custom_command(OUTPUT ${OUTPUT}
+             COMMAND ${DXC} ${ARGN} ${FILENAME} /Fo ${OUTPUT} -MF ${OUTPUT}.d
+             COMMAND ${DXC} ${ARGN} ${FILENAME} /Fo ${OUTPUT}
+--- a/src/common/rt64_filesystem_directory.h
++++ b/src/common/rt64_filesystem_directory.h
+@@ -9,6 +9,11 @@
+ #include <filesystem>
+ 
+ namespace RT64 {
++    inline std::string directoryPathUTF8(const std::filesystem::path& path) {
++        const auto value = path.u8string();
++        return std::string(reinterpret_cast<const char*>(value.data()), value.size());
++    }
++
+     struct FileSystemDirectoryIterator : FileSystemIteratorImplementation {
+         std::filesystem::recursive_directory_iterator dirIterator;
+         std::filesystem::path directoryPath;
+@@ -26,7 +31,7 @@
+ 
+         const std::string &value() override {
+             if (!pathStrValid) {
+-                pathStr = std::filesystem::relative(dirIterator->path(), directoryPath).u8string();
++                pathStr = directoryPathUTF8(std::filesystem::relative(dirIterator->path(), directoryPath));
+                 pathStrValid = true;
+             }
+ 
+@@ -85,7 +90,7 @@
+                 return std::string();
+             }
+ 
+-            return relativePath.u8string();
++            return directoryPathUTF8(relativePath);
+         }
+         
+         bool load(const std::string &path, uint8_t *fileData, size_t fileDataMaxByteCount) const override {
+--- /dev/null
++++ b/src/common/rt64_hd_effects.h
+@@ -0,0 +1,25 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <array>
++#include <mutex>
++#include <unordered_map>
++namespace RT64 { namespace HD {
++inline std::atomic<float> bloom{0.20f}, lighting{0.30f}, shadows{0.35f}, ao{0.30f}, waterStrength{0.35f};
++inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{50};
++inline std::atomic<bool> capture{true}, capture2D{true}, textures{true}, grass{true}, particles{true}, leaves{true}, water{true}, framebuffers{true}, gameplay{false};
++inline std::atomic<float> grassDensity{0.5f}, particleDensity{0.35f}, leafDensity{0.35f};
++inline float seconds() {static const auto begin=std::chrono::steady_clock::now();return std::chrono::duration<float>(std::chrono::steady_clock::now()-begin).count();}
++struct Camera { std::array<float,16> view{}; std::array<float,3> player{}; bool playing = false; };
++inline std::mutex cameraMutex;
++inline std::unordered_map<unsigned, Camera> cameras;
++inline void publishCamera(unsigned address, const Camera& camera) {
++    std::lock_guard lock(cameraMutex); cameras[address] = camera;
++}
++inline bool readCamera(unsigned address, Camera& camera) {
++    std::unique_lock lock(cameraMutex, std::try_to_lock);
++    if (!lock) return false;
++    auto it = cameras.find(address); if (it == cameras.end()) return false;
++    camera = it->second; return camera.playing;
++}
++} }
+--- a/src/hle/rt64_application.cpp
++++ b/src/hle/rt64_application.cpp
+@@ -491,6 +491,7 @@
+         presentExt.swapChain = swapChain.get();
+         presentExt.presentGraphicsWorker = presentGraphicsWorker.get();
+         presentExt.workloadQueue = workloadQueue.get();
++        presentExt.textureCache = textureCache.get();
+         presentExt.sharedResources = sharedQueueResources.get();
+         presentExt.shaderLibrary = shaderLibrary.get();
+         presentExt.createdGraphicsAPI = chosenGraphicsAPI;
+--- a/src/hle/rt64_draw_call.h
++++ b/src/hle/rt64_draw_call.h
+@@ -70,6 +70,7 @@
+     struct DrawCall {
+         // Global frame call index.
+         uint32_t uid;
++        bool hdGenerated = false;
+         uint32_t callIndex;
+         uint16_t minWorldMatrix;
+         uint16_t maxWorldMatrix;
+@@ -179,6 +180,10 @@
+         uint8_t reinterpretFmt;
+         bool rawTMEM;
+         bool valid;
++        bool hdTurf = false;
++        bool hdLeaves = false;
++        bool hdWater = false;
++        uint64_t hdTurfHash = 0;
+ 
+         // What the tile copy holds when one is used (FramebufferManager::tileCopySource()), where tmemHashOrID is only
+         // the copy's ID: matchRectScrolls pairs rects drawn from tile copies by it.
+--- a/src/hle/rt64_frame_dump.h
++++ b/src/hle/rt64_frame_dump.h
+@@ -121,6 +121,8 @@
+         double fromSeconds = 0.0;
+         double toSeconds = 1e30;
+         uint32_t rate = 0;
++        uint32_t maxWidth=MaxWidth,captureStride=1,captureCounter=0;
++        bool presented=false;
+         std::chrono::steady_clock::time_point start;
+         std::atomic<bool> started = false;
+         FILE *framesFile = nullptr;
+@@ -150,6 +152,7 @@
+             uint32_t height;
+             uint32_t rowPitch;
+             bool sixteenBits;
++            bool bgra;
+         } readbackFrame = {};
+ 
+         static FrameDump *get() {
+@@ -176,6 +179,9 @@
+                     d->rate = uint32_t(std::max(atoi(rate), 0));
+                 }
+ 
++                if(const char* width=getenv("RT64_FRAME_DUMP_MAX_WIDTH"))d->maxWidth=uint32_t(std::clamp(atoi(width),64,3840));
++                if(const char* stride=getenv("RT64_FRAME_DUMP_EVERY"))d->captureStride=uint32_t(std::clamp(atoi(stride),1,10000));
++                d->presented=getenv("RT64_FRAME_DUMP_PRESENT")!=nullptr;
+                 d->framesFile = fopen((d->dir + "/frames.bin").c_str(), "wb");
+                 d->sidesFile = fopen((d->dir + "/sides.tsv").c_str(), "w");
+                 if ((d->framesFile == nullptr) || (d->sidesFile == nullptr)) {
+@@ -259,24 +265,26 @@
+                 const uint8_t *data = reinterpret_cast<const uint8_t *>(readbackBuffer->map());
+                 if (data != nullptr) {
+                     addFrame(readbackFrame.presentId, readbackFrame.index, readbackFrame.count, data, readbackFrame.width,
+-                        readbackFrame.height, readbackFrame.rowPitch, readbackFrame.sixteenBits);
++                        readbackFrame.height, readbackFrame.rowPitch, readbackFrame.sixteenBits,readbackFrame.bgra);
+                     readbackBuffer->unmap();
+                 }
+ 
+                 readbackFrame.width = 0;
+             }
+ 
++            if(started && (!inWindow() || (++captureCounter%captureStride)!=0))return;
++            const bool bgra=p.textureFormat==RenderFormat::B8G8R8A8_UNORM;
+             const bool sixteenBits = (p.textureFormat == RenderFormat::R16G16B16A16_UNORM);
+-            if ((p.texture == nullptr) || (p.vi == nullptr) || ((p.textureFormat != RenderFormat::R8G8B8A8_UNORM) && !sixteenBits)) {
++            if ((p.texture == nullptr) || (!presented && p.vi == nullptr) || ((p.textureFormat != RenderFormat::R8G8B8A8_UNORM) && !sixteenBits && !bgra)) {
+                 return;
+             }
+ 
+             // The picture's box, as the VI shader reads the texture: the framebuffer's size at the target's scale.
+-            const uint32_t fbWidth = p.vi->fbSize().x;
+-            const uint32_t fbHeight = p.vi->fbSize().y;
++            const uint32_t fbWidth = presented?p.textureWidth:p.vi->fbSize().x;
++            const uint32_t fbHeight = presented?p.textureHeight:p.vi->fbSize().y;
+             const float scale = float(std::max(p.downsamplingScale, 1U));
+-            const uint32_t width = std::min(p.textureWidth, uint32_t(std::lround(float(fbWidth) * float(p.resolutionScale.x) / scale)));
+-            const uint32_t height = std::min(p.textureHeight, uint32_t(std::lround(float(fbHeight) * float(p.resolutionScale.y) / scale)));
++            const uint32_t width = std::min(p.textureWidth, uint32_t(std::lround(float(fbWidth) * (presented?1.0f:float(p.resolutionScale.x)) / scale)));
++            const uint32_t height = std::min(p.textureHeight, uint32_t(std::lround(float(fbHeight) * (presented?1.0f:float(p.resolutionScale.y)) / scale)));
+             if ((width == 0) || (height == 0)) {
+                 return;
+             }
+@@ -296,13 +304,13 @@
+             commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(readbackBuffer.get(), p.textureFormat, width, height, 1, rowPitch / pixelSize),
+                 RenderTextureCopyLocation::Subresource(p.texture), 0, 0, 0, &box);
+             commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(p.texture, RenderTextureLayout::SHADER_READ));
+-            readbackFrame = { presentId, index, count, width, height, rowPitch, sixteenBits };
++            readbackFrame = { presentId, index, count, width, height, rowPitch, sixteenBits,bgra };
+         }
+ 
+         // A presented frame's pixels, as a readback of its color target holds them: rows rowPitch bytes apart, 4
+         // channels of 8 or of 16 bits. Present thread.
+         void addFrame(uint64_t presentId, uint32_t index, uint32_t count, const uint8_t *data, uint32_t width, uint32_t height,
+-            uint32_t rowPitch, bool sixteenBits)
++            uint32_t rowPitch, bool sixteenBits,bool bgra=false)
+         {
+             if (!started.exchange(true)) {
+                 start = std::chrono::steady_clock::now();
+@@ -312,7 +320,7 @@
+                 return;
+             }
+ 
+-            const uint32_t factor = (width + MaxWidth - 1) / MaxWidth;
++            const uint32_t factor = (width + maxWidth - 1) / maxWidth;
+             const uint32_t outWidth = width / factor;
+             const uint32_t outHeight = height / factor;
+             Frame frame;
+@@ -335,7 +343,7 @@
+                             const uint8_t *p = row + size_t(x * factor + fx) * pixelSize;
+                             for (int c = 0; c < 3; c++) {
+                                 // A 16-bit channel's high byte, little endian.
+-                                sum[c] += sixteenBits ? p[c * 2 + 1] : p[c];
++                                sum[c] += sixteenBits ? p[c * 2 + 1] : p[bgra?2-c:c];
+                             }
+                         }
+                     }
+--- a/src/hle/rt64_framebuffer.h
++++ b/src/hle/rt64_framebuffer.h
+@@ -63,6 +63,13 @@
+         bool rdramChanged;
+         bool interpolationEnabled;
+         bool everUsedAsDepth;
++        bool hdHas3D = false;
++        uint32_t hdDepthAddress = 0;
++        hlslpp::float4x4 hdInvProjection = hlslpp::float4x4::identity();
++        hlslpp::float4 hdDepthViewport = hlslpp::float4(0, 0, 1, 0);
++        bool hdProjectionValid = false;
++        bool hdWorldLighting = false;
++        uint64_t hdSceneFrame = ~uint64_t(0);
+ 
+         Framebuffer();
+         ~Framebuffer();
+--- a/src/hle/rt64_framebuffer_pair.cpp
++++ b/src/hle/rt64_framebuffer_pair.cpp
+@@ -33,6 +33,8 @@
+     // FramebufferPair
+ 
+     void FramebufferPair::reset() {
++        hdTerrainGenerated = false;
++        hdProjectionValid = false; hdWorldLighting = false;
+         fastPaths = {};
+         flushReason = FlushReason::None;
+         displayListAddress = 0;
+--- a/src/hle/rt64_framebuffer_pair.h
++++ b/src/hle/rt64_framebuffer_pair.h
+@@ -35,6 +35,11 @@
+             bool clearDepthOnly : 1;
+         } fastPaths;
+ 
++        bool hdTerrainGenerated = false;
++        bool hdProjectionValid = false, hdWorldLighting = false;
++        uint32_t hdDepthAddress = 0, hdProjectionIndex = 0;
++        hlslpp::float4x4 hdInvProjection = hlslpp::float4x4::identity();
++        hlslpp::float4 hdDepthViewport = hlslpp::float4(1,1,1,0);
+         uint32_t displayListAddress;
+         uint64_t displayListCounter;
+         std::vector<Projection> projections;
+--- /dev/null
++++ b/src/hle/rt64_hd_grass.h
+@@ -0,0 +1,451 @@
++#pragma once
++#include "common/rt64_hd_effects.h"
++#include "rt64_workload.h"
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cmath>
++#include <unordered_set>
++
++#include <algorithm>
++
++namespace RT64 { namespace HD {
++// Reviewed against the user's pack: fine turf and the Woods of Light flowered turf.
++// Rock, foliage, water, painted green props and alpha textures are deliberately absent.
++inline bool turfTexture(uint64_t hash) {
++    return hash == 0x76659a4c79f8c12eULL || hash == 0x35f2b121cb73509eULL;
++}
++inline bool leafTexture(uint64_t hash) {
++    switch(hash) {
++    case 0x996477e244a70444ULL: case 0x6048533066ce5b38ULL:
++    case 0x5ff0b0a204f16d97ULL: case 0x520cd69ad82bf8a5ULL:
++    case 0x351906cd7db056e4ULL: case 0x40450a6bd9b952a3ULL:
++    case 0xe530ec18a551cd3fULL: case 0xe5f3f7f5732ef50eULL:
++    case 0x9fe1a9deaf42fdc5ULL: case 0xe7f9264d6f2de09aULL:
++    case 0xbd1d2b6c67087b0cULL: return true;
++    default:return false;
++    }
++}
++inline bool waterTexture(uint64_t hash) { return hash==0xe2fdff288d675b04ULL || hash==0xef5003f2341b695cULL || hash==0x666362f881a3120eULL || hash==0xad07cf695b335876ULL; }
++inline uint32_t grassHash(int x, int y, int z=0) {
++    uint32_t h = uint32_t(x)*0x8da6b343U ^ uint32_t(y)*0xd8163841U ^ uint32_t(z)*0xcb1ab31fU;
++    h ^= h >> 16; h *= 0x7feb352dU; h ^= h >> 15; h *= 0x846ca68bU; return h ^ (h >> 16);
++}
++struct TurfColors { std::array<std::array<uint8_t,3>,4096> pixels{}; };
++inline std::unordered_map<uint64_t,TurfColors> turfColors;
++inline void rememberTurf(uint64_t hash,const uint8_t* bytes,unsigned line,unsigned tmem,unsigned palette) {
++    if(turfColors.count(hash)) return;
++    auto& image=turfColors[hash];
++    for(unsigned y=0;y<64;++y) for(unsigned x=0;x<64;++x) {
++        unsigned address=(tmem*8+y*line*8+x/2)&2047;
++        if(y&1) address^=4;
++        unsigned index=palette*16+((bytes[address]>>((x&1)?0:4))&15);
++        unsigned pos=2048+index*8;
++        unsigned c=(unsigned(bytes[pos])<<8)|bytes[pos+1];
++        for(unsigned k=0;k<3;++k) {unsigned v=(c>>(11-k*5))&31;image.pixels[y*64+x][k]=uint8_t((v<<3)|(v>>2));}
++    }
++}
++struct GrassBend { float x=0, y=0, flat=0, last=0; };
++inline void generateTerrainDetails(Workload& workload,bool debugPositions=false) {
++    if ((!grass.load() || grassDensity.load() <= 0) && (!particles.load() || particleDensity.load() <= 0) && (!leaves.load() || leafDensity.load()<=0)) return;
++    const auto cpuBegin=std::chrono::steady_clock::now();
++    auto& data = workload.drawData;
++    const bool diagnostics=std::getenv("RAYMAN2_HD_DIAGNOSTICS")!=nullptr;
++    static const auto start = std::chrono::steady_clock::now();
++    const float time = std::chrono::duration<float>(std::chrono::steady_clock::now()-start).count();
++    static std::unordered_map<uint64_t,GrassBend> bends;
++    if (bends.size()>20000) {
++        for (auto it=bends.begin();it!=bends.end();) {
++            if (time-it->second.last>3.0f) it=bends.erase(it); else ++it;
++        }
++    }
++    uint32_t faceCursor = uint32_t(workload.drawRanges.faceIndices.first);
++    uint32_t tufts=0, leafClusters=0, motes=0, testedCells=0, camerasFound=0, turfCalls=0;
++    float maxTerrainUp=0, nearestTerrain=1e9f, lastRenderScale=0, maxAnchorDrift=0;
++    uint32_t anchorChecks=0;
++    const uint32_t tuftBudget = uint32_t(2500+grassDensity.load()*9000);
++    const uint32_t leafBudget=uint32_t(100+leafDensity.load()*650);
++    const uint32_t moteBudget = uint32_t(8+particleDensity.load()*56);
++    const float spacing = 0.34f-grassDensity.load()*0.20f;
++    std::unordered_set<uint64_t> cells;
++    for (uint32_t fi=0;fi<workload.fbPairCount;++fi) {
++        auto& pair=workload.fbPairs[fi];
++        if (pair.hdTerrainGenerated) {
++            for(uint32_t pi=0;pi<pair.projectionCount;++pi) if(pair.projections[pi].usesViewport())
++                for(uint32_t ci=0;ci<pair.projections[pi].gameCallCount;++ci) {
++                    auto& call=pair.projections[pi].gameCalls[ci];
++                    if(!call.callDesc.hdGenerated) faceCursor+=call.callDesc.triangleCount*3;
++                }
++            continue;
++        }
++        pair.hdTerrainGenerated=true;
++        const uint32_t originalProjectionCount=pair.projectionCount;
++        // Collect before appending: adding projections can reallocate the vector.
++        struct Batch { uint32_t projection, world; DrawCall source; std::vector<uint32_t> grassFaces, moteFaces; uint16_t minWorld=65535, maxWorld=0; };
++        std::vector<Batch> batches;
++        for(uint32_t pi=0;pi<originalProjectionCount;++pi) {
++            const auto& proj=pair.projections[pi];
++            const uint32_t t=proj.transformsIndex;
++            Camera camera;
++            bool haveCamera=false;
++            for(const auto& item:workload.physicalAddressTransformMap) {
++                if(item.second==t && readCamera(item.first,camera)) {haveCamera=true;break;}
++            }
++            hlslpp::float4x4 view=hlslpp::float4x4::identity();
++            if(haveCamera) {
++                const auto& m=camera.view;
++                view=hlslpp::float4x4(m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15]);
++            }
++            const auto invView=hlslpp::inverse(view);
++            // Rayman's renderer expresses camera-space coordinates in near-plane units;
++            // its gameplay camera and tracked player are in world units (near plane = 1).
++            const auto& projectionMatrix=data.projTransforms[t];
++            const float nearDenominator=float(projectionMatrix[2][2]+projectionMatrix[2][3]);
++            const float renderScale=std::abs(nearDenominator)>1e-7f ? std::max(1.0f,std::abs(float(projectionMatrix[3][2])/nearDenominator)) : 1.0f;
++            const auto scale=hlslpp::float4x4(renderScale,0,0,0,0,renderScale,0,0,0,0,renderScale,0,0,0,0,1);
++            const auto eye4=hlslpp::mul(hlslpp::float4(0,0,0,1),invView);
++            const hlslpp::float3 eye=eye4.xyz;
++            const hlslpp::float3 player(camera.player[0],camera.player[1],camera.player[2]);
++            if(haveCamera) ++camerasFound;
++            int batchIndex=-1;
++            struct TerrainContext { hlslpp::float4x4 inverse; hlslpp::float3 tangent,bitangent,normal;float scale;uint16_t world;bool leaf; };
++            struct Pending { float distance;hlslpp::float3 root,localRoot;std::array<float,3> color;float fade,windPhase;uint32_t h;uint64_t key;size_t context; };
++            static thread_local std::vector<Pending> pending;
++            static thread_local std::vector<TerrainContext> contexts;
++            pending.clear();contexts.clear();
++            if(pending.capacity()<12000)pending.reserve(12000);
++            if(contexts.capacity()<512)contexts.reserve(512);
++                const auto appendLocalVertex=[&](hlslpp::float3 p, uint8_t r,uint8_t g,uint8_t b,uint8_t a,uint16_t world) {
++                    auto& batch=batches[batchIndex];
++                    batch.minWorld=std::min(batch.minWorld,world);batch.maxWorld=std::max(batch.maxWorld,world);
++                    const uint32_t idx=data.vertexCount();
++                    data.posFloats.insert(data.posFloats.end(),{float(p.x),float(p.y),float(p.z)});
++                    data.velFloats.insert(data.velFloats.end(),{0,0,0});
++                    data.tcFloats.insert(data.tcFloats.end(),{0,0});data.tcVelFloats.insert(data.tcVelFloats.end(),{0,0});
++                    data.normColBytes.insert(data.normColBytes.end(),{r,g,b,a});
++                    data.viewProjIndices.push_back(uint16_t(t));data.worldIndices.push_back(world);
++                    data.fogIndices.push_back(0);data.lightIndices.push_back(0);data.lightCounts.push_back(0);data.lookAtIndices.push_back(0);
++                    if(debugPositions) {
++                        auto clip=hlslpp::mul(hlslpp::mul(hlslpp::float4(p,1),data.worldTransforms[world]),data.viewProjTransforms[t]);
++                        data.posTransformed.push_back(clip);
++                        const auto& vp=data.rspViewports[t];
++                        const float w=std::abs(float(clip.w))<1e-6f?1e-6f:float(clip.w);
++                        data.posScreen.push_back((clip.xyz/hlslpp::float3(w,-w,w))*vp.scale+vp.translate);
++                    } else {
++                        // HD calls bypass CPU RSP triangle tests and matching. The
++                        // GPU computes these positions with the terrain's matrices.
++                        data.posTransformed.emplace_back(0,0,0,1);
++                        data.posScreen.emplace_back(0,0,0);
++                    }
++                    return idx;
++                };
++            for(uint32_t ci=0;ci<proj.gameCallCount;++ci) {
++                const auto source=proj.gameCalls[ci].callDesc;
++                if(!proj.usesViewport()) continue;
++                const uint32_t firstFace=faceCursor;
++                faceCursor+=source.triangleCount*3;
++                if(!haveCamera || proj.type!=Projection::Type::Perspective || source.tileCount==0 || source.hdGenerated || (!source.otherMode.zUpd() && !source.otherMode.zCmp())) continue;
++                bool turf=false,leaf=false; uint64_t turfHash=0;
++                for(uint32_t tile=0;tile<source.tileCount;++tile) {
++                    const auto& ct=data.callTiles[source.tileIndex+tile];
++                    if(!ct.tileCopyUsed && (ct.hdTurf || ct.hdLeaves)) {turf=ct.hdTurf;leaf=ct.hdLeaves;turfHash=ct.hdTurfHash;break;}
++                }
++                if((!turf && !leaf) || testedCells>=70000) continue;
++                lastRenderScale=renderScale;
++                ++turfCalls;
++                static bool notedTurf=false;
++                if(!notedTurf && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
++                    fprintf(stderr,"HD turf: projection %u, camera=%d, faces=%u, renderScale=%.3f, eye=(%.2f %.2f %.2f), player=(%.2f %.2f %.2f)\n",t,int(haveCamera),source.triangleCount,renderScale,float(eye.x),float(eye.y),float(eye.z),float(player.x),float(player.y),float(player.z));notedTurf=true;
++                }
++                if(batchIndex<0) {
++                    const uint32_t w=uint32_t(data.worldTransforms.size());
++                    // Seal the original matrices' contiguous vertex ranges before
++                    // appending HD vertices. This unused sentinel owns that range;
++                    // every HD vertex itself references its source terrain matrix.
++                    data.worldTransforms.push_back(hlslpp::float4x4::identity());
++                    data.worldTransformGroups.push_back(0);
++                    data.worldTransformPhysicalAddresses.push_back(0x00FFE000U+t*64);
++                    data.worldTransformSegmentedAddresses.push_back(0);
++                    data.worldTransformVertexIndices.push_back(data.vertexCount());
++                    batchIndex=int(batches.size());batches.push_back({t,w,source,{},{}});
++                }
++                auto& batch=batches[batchIndex];
++                const auto image=turfColors.find(turfHash);
++                for(uint32_t tr=0;tr<source.triangleCount;++tr) {
++                    hlslpp::float3 v[3], local[3]; bool valid=true;
++                    const uint16_t sourceWorld=data.worldIndices[data.faceIndices[firstFace+tr*3]];
++                    auto localToWorld=hlslpp::mul(data.worldTransforms[sourceWorld],data.viewTransforms[t]);
++                    const auto inverseScale=hlslpp::float4x4(1/renderScale,0,0,0,0,1/renderScale,0,0,0,0,1/renderScale,0,0,0,0,1);
++                    localToWorld=hlslpp::mul(hlslpp::mul(localToWorld,inverseScale),invView);
++                    const auto inverseLocalToWorld=hlslpp::inverse(localToWorld);
++                    const auto localToClip=hlslpp::mul(data.worldTransforms[sourceWorld],data.viewProjTransforms[t]);
++                    float uv[3][2],shade[3][3];
++                    for(int k=0;k<3;++k) {
++                        auto idx=data.faceIndices[firstFace+tr*3+k];
++                        for(int c=0;c<2;++c)uv[k][c]=data.tcFloats[idx*2+c];
++                        for(int c=0;c<3;++c)shade[k][c]=data.lightCounts[idx]?1.0f:data.normColBytes[idx*4+c]/255.0f;
++                    }
++                    for(int k=0;k<3;++k) {
++                        uint32_t idx=data.faceIndices[firstFace+tr*3+k];
++                        if(idx*3+2>=data.posFloats.size() || data.worldIndices[idx]!=sourceWorld) {valid=false;break;}
++                        hlslpp::float4 p(data.posFloats[idx*3],data.posFloats[idx*3+1],data.posFloats[idx*3+2],1);
++                        local[k]=p.xyz;
++                        p=hlslpp::mul(p,data.worldTransforms[data.worldIndices[idx]]);
++                        p=hlslpp::mul(p,data.viewTransforms[t]);
++                        p.xyz /= renderScale;
++                        v[k]=hlslpp::mul(p,invView).xyz;
++                    }
++                    for (const auto& point : v) valid = valid && std::isfinite(float(point.x)) && std::isfinite(float(point.y)) && std::isfinite(float(point.z));
++                    if(!valid) continue;
++                    const auto ab=v[1]-v[0],ac=v[2]-v[0];
++                    const auto n=hlslpp::cross(ab,ac);
++                    const float len=std::sqrt(float(hlslpp::dot(n,n)));
++                    const float area=float(ab.x*ac.y-ab.y*ac.x);
++                    maxTerrainUp=std::max(maxTerrainUp,std::abs(float(n.z))/std::max(len,1e-9f));
++                    auto center=(v[0]+v[1]+v[2])/3.0f-eye;
++                    nearestTerrain=std::min(nearestTerrain,std::sqrt(float(center.x*center.x+center.y*center.y)));
++                    static bool notedTriangle=false;
++                    if(!notedTriangle && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
++                        fprintf(stderr,"HD turf triangle: (%.2f %.2f %.2f) (%.2f %.2f %.2f) (%.2f %.2f %.2f), up=%.3f, area=%.3f\n",float(v[0].x),float(v[0].y),float(v[0].z),float(v[1].x),float(v[1].y),float(v[1].z),float(v[2].x),float(v[2].y),float(v[2].z),std::abs(float(n.z))/std::max(len,1e-9f),area);notedTriangle=true;
++                    }
++                    if(len<0.03f) continue;
++                    // Anchor the lattice in the original terrain vertices, never in
++                    // camera-reconstructed world space. Keep native matrix ownership
++                    // so grass and ground receive precisely the same interpolation.
++                    auto localAB=local[1]-local[0],localAC=local[2]-local[0];
++                    auto localNormal=hlslpp::cross(localAB,localAC);
++                    float localLength=std::sqrt(float(hlslpp::dot(localNormal,localNormal)));
++                    if(localLength<1e-7f) continue;
++                    localNormal/=localLength;
++                    // Reviewed terrain meshes use local Z up. A camera-derived
++                    // slope changed classification during camera turns; test the
++                    // immutable mesh normal instead, keeping green cliffs excluded.
++                    if(turf && std::abs(float(localNormal.z))<0.70f) continue;
++                    if(turf && float(localNormal.z)<0) localNormal=-localNormal;
++                    int drop=0;
++                    for(int axis=1;axis<3;++axis) if(std::abs(float(localNormal[axis]))>std::abs(float(localNormal[drop]))) drop=axis;
++                    const int axisA=(drop+1)%3,axisB=(drop+2)%3;
++                    const float localArea=float(localAB[axisA]*localAC[axisB]-localAB[axisB]*localAC[axisA]);
++                    if(std::abs(localArea)<1e-7f) continue;
++                    hlslpp::float3 edgeCamera=hlslpp::mul(hlslpp::float4(localAB,0),data.worldTransforms[sourceWorld]).xyz;
++                    float modelScale=std::sqrt(float(hlslpp::dot(edgeCamera,edgeCamera))/float(hlslpp::dot(localAB,localAB)))/renderScale;
++                    if(!std::isfinite(modelScale) || modelScale<1e-7f) continue;
++                    // Fixed-point camera rotation changes lengths by tiny rounding
++                    // errors. Quantize only the density scale, never root positions.
++                    modelScale=std::exp2(std::round(std::log2(modelScale)*32.0f)/32.0f);
++                    const float localSpacing=(leaf?(0.95f-leafDensity.load()*0.30f):spacing)/modelScale;
++                    const hlslpp::float3 localEye=hlslpp::mul(hlslpp::float4(eye,1),inverseLocalToWorld).xyz;
++                    const float localRadius=34.0f/modelScale;
++                    float minX=std::max(std::min({float(local[0][axisA]),float(local[1][axisA]),float(local[2][axisA])}),float(localEye[axisA])-localRadius);
++                    float maxX=std::min(std::max({float(local[0][axisA]),float(local[1][axisA]),float(local[2][axisA])}),float(localEye[axisA])+localRadius);
++                    float minY=std::max(std::min({float(local[0][axisB]),float(local[1][axisB]),float(local[2][axisB])}),float(localEye[axisB])-localRadius);
++                    float maxY=std::min(std::max({float(local[0][axisB]),float(local[1][axisB]),float(local[2][axisB])}),float(localEye[axisB])+localRadius);
++                    uint32_t triangleSeed=uint32_t(turfHash);
++                    for(int k=0;k<3;++k) triangleSeed+=grassHash(int(std::round(float(local[k].x)*8)),int(std::round(float(local[k].y)*8)),int(std::round(float(local[k].z)*8)));
++                    if(leaf) {
++                        static std::unordered_map<uint32_t,bool> leafSides;
++                        if(leafSides.size()>8192)leafSides.clear();
++                        const auto side=leafSides.emplace(triangleSeed,float(hlslpp::dot(localNormal,localEye-local[0]))>=0);
++                        if(!side.first->second)localNormal=-localNormal;
++                    }
++                    auto tangent=localAB/std::sqrt(float(hlslpp::dot(localAB,localAB)));
++                    auto bitangent=hlslpp::cross(localNormal,tangent);
++                    const size_t contextIndex=contexts.size();
++                    contexts.push_back({inverseLocalToWorld,tangent,bitangent,localNormal,modelScale,sourceWorld,leaf});
++                    for(int gx=int(std::floor(minX/localSpacing));gx<=int(std::floor(maxX/localSpacing)) && testedCells<70000;++gx)
++                    for(int gy=int(std::floor(minY/localSpacing));gy<=int(std::floor(maxY/localSpacing)) && testedCells<70000;++gy) {
++                        ++testedCells;
++                        const auto h=grassHash(gx,gy,drop)^triangleSeed;
++                        float gridA=(gx+0.18f+float(h&255)/400.0f)*localSpacing;
++                        float gridB=(gy+0.18f+float((h>>8)&255)/400.0f)*localSpacing;
++                        float bx=gridA-float(local[0][axisA]),by=gridB-float(local[0][axisB]);
++                        float u=(bx*float(localAC[axisB])-by*float(localAC[axisA]))/localArea;
++                        float vv=(float(localAB[axisA])*by-float(localAB[axisB])*bx)/localArea;
++                        if(u<0 || vv<0 || u+vv>1) continue;
++                        const auto localRoot=local[0]+localAB*u+localAC*vv+localNormal*(0.006f/modelScale);
++                        const hlslpp::float3 root=hlslpp::mul(hlslpp::float4(localRoot,1),localToWorld).xyz;
++                        const float x=float(root.x),y=float(root.y),z=float(root.z);
++                        // Large terrain triangles can extend behind the camera. Do not
++                        // let invisible roots consume the near-field geometry budget.
++                        auto rootClip=hlslpp::mul(hlslpp::float4(localRoot,1),localToClip);
++                        const float rootW=float(rootClip.w);
++                        if(rootW<=0 || std::abs(float(rootClip.x))>rootW*1.8f || std::abs(float(rootClip.y))>rootW*1.5f) continue;
++                        float distance=std::sqrt(float(hlslpp::dot(root-eye,root-eye)));
++                        float fade=std::clamp((30.0f-distance)/10.0f,0.0f,1.0f);
++                        if(fade<=0) continue;
++                        uint64_t key=(uint64_t(h)<<32)|grassHash(gx,gy,int(triangleSeed));
++                        if(!cells.insert(key).second) continue;
++                        if(diagnostics) {
++                            static std::unordered_map<uint64_t,std::array<float,3>> anchors;
++                            if(anchors.size()>50000) anchors.clear();
++                            auto found=anchors.emplace(key,std::array<float,3>{float(localRoot.x),float(localRoot.y),float(localRoot.z)});
++                            if(!found.second) {
++                                auto previous=hlslpp::float3(found.first->second[0],found.first->second[1],found.first->second[2]);
++                                auto delta=localRoot-previous;
++                                maxAnchorDrift=std::max(maxAnchorDrift,std::sqrt(float(hlslpp::dot(delta,delta))));++anchorChecks;
++                            }
++                        }
++                        std::array<float,3> color{70,100,25};
++                        if(image!=turfColors.end()) {
++                            float texU=uv[0][0]+(uv[1][0]-uv[0][0])*u+(uv[2][0]-uv[0][0])*vv;
++                            float texV=uv[0][1]+(uv[1][1]-uv[0][1])*u+(uv[2][1]-uv[0][1])*vv;
++                            int sx=int(std::floor(texU))&63,sy=int(std::floor(texV))&63;
++                            for(int c=0;c<3;++c) color[c]=image->second.pixels[sy*64+sx][c]*(shade[0][c]+(shade[1][c]-shade[0][c])*u+(shade[2][c]-shade[0][c])*vv);
++                        }
++                        static bool notedColor=false;
++                        if(!notedColor && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {fprintf(stderr,"HD turf color: hash=%llx RGB=(%.0f %.0f %.0f), pixel=(%u %u %u)\n",(unsigned long long)turfHash,color[0],color[1],color[2],image==turfColors.end()?0:image->second.pixels[0][0],image==turfColors.end()?0:image->second.pixels[0][1],image==turfColors.end()?0:image->second.pixels[0][2]);notedColor=true;}
++                        const float windPhase=float(localRoot[axisA])*modelScale*0.7f+float(localRoot[axisB])*modelScale*0.43f;
++                        pending.push_back({distance,root,localRoot,color,fade,windPhase,h,key,contextIndex});
++                    }
++                }
++            }
++            std::sort(pending.begin(),pending.end(),[](const Pending& a,const Pending& b){return a.distance==b.distance?a.key<b.key:a.distance<b.distance;});
++            const size_t remaining=tuftBudget>tufts?tuftBudget-tufts:0;
++            const float budgetRadius=pending.size()>remaining && remaining>0?pending[remaining-1].distance:30.0f;
++            for(const auto& candidate:pending) {
++                float priorityFade=std::clamp((budgetRadius-candidate.distance)/3.0f,0.0f,1.0f);
++                const auto& context=contexts[candidate.context];
++                const auto& root=candidate.root;const auto& localRoot=candidate.localRoot;
++                const auto& color=candidate.color;
++                float fade=candidate.fade,distance=candidate.distance,windPhase=candidate.windPhase;
++                float x=float(root.x),y=float(root.y),z=float(root.z);
++                const auto h=candidate.h;const auto key=candidate.key;
++                const auto& inverseLocalToWorld=context.inverse;
++                const auto& tangent=context.tangent;const auto& bitangent=context.bitangent;const auto& localNormal=context.normal;
++                const auto modelScale=context.scale;const auto sourceWorld=context.world;
++                auto& batch=batches[batchIndex];
++                        const auto appendVertex=[&,localRoot,root,inverseLocalToWorld,sourceWorld,appendLocalVertex](hlslpp::float3 p,uint8_t r,uint8_t g,uint8_t b,uint8_t a) {
++                            auto localP=localRoot+hlslpp::mul(hlslpp::float4(p-root,0),inverseLocalToWorld).xyz;
++                            return appendLocalVertex(localP,r,g,b,a,sourceWorld);
++                        };
++                        const auto appendGrassVertex=[&,localRoot,root,tangent,bitangent,localNormal,modelScale,sourceWorld,appendLocalVertex](hlslpp::float3 p,uint8_t r,uint8_t g,uint8_t b,uint8_t a) {
++                            const auto delta=(p-root)/modelScale;
++                            auto localP=localRoot+tangent*delta.x+bitangent*delta.y+localNormal*delta.z;
++                            return appendLocalVertex(localP,r,g,b,a,sourceWorld);
++                        };
++                        fade*=priorityFade;
++                        if(fade<=0) continue;
++                        if(!context.leaf && grass.load() && grassDensity.load()>0 && tufts<tuftBudget) {
++                            auto& bend=bends[key];float dt=std::clamp(time-bend.last,0.0f,0.1f);bend.last=time;
++                            float px=x-float(player.x),py=y-float(player.y),pd=std::sqrt(px*px+py*py);
++                            float touch=std::abs(z-float(player.z))<2.2f?std::clamp((1.15f-pd)/1.15f,0.0f,1.0f):0;
++                            float response=1-std::exp(-dt*(touch>0?14.0f:3.5f));
++                            bend.x+=(px/std::max(pd,0.05f)*touch*0.26f-bend.x)*response;
++                            bend.y+=(py/std::max(pd,0.05f)*touch*0.26f-bend.y)*response;
++                            bend.flat+=(touch*0.68f-bend.flat)*response;
++                            float phase=float(h&1023)*0.00614f;
++                            float wind=std::sin(time*0.85f+windPhase)+0.35f*std::sin(time*1.35f+phase);
++                            float height=(0.08f+std::pow(float((h>>16)&255)/255.0f,1.3f)*0.22f)*fade*(1-bend.flat);
++                            for(int cross=0;cross<2;++cross) {
++                                float angle=phase+cross*2.39996f;
++                                float bladeHeight=height*(cross?0.60f+float((h>>8)&255)*0.0013f:1.0f);
++                                float lean=(0.045f+float((h>>20)&255)*0.00038f)*fade;
++                                hlslpp::float3 tipOffset(std::cos(angle)*lean+wind*0.022f+bend.x,std::sin(angle)*lean+wind*0.015f+bend.y,bladeHeight*0.82f);
++                                float width=(0.010f+float((h>>(cross?12:24))&255)*0.000045f)*fade;
++                                hlslpp::float3 side(-std::sin(angle)*width,std::cos(angle)*width,0);
++                                hlslpp::float3 middle=root+hlslpp::float3(tipOffset.x*0.22f,tipOffset.y*0.22f,bladeHeight*0.60f);
++                                auto vertex=[&](hlslpp::float3 p,float brightness) {
++                                    return appendGrassVertex(p,uint8_t(std::clamp(color[0]*brightness,0.0f,255.0f)),uint8_t(std::clamp(color[1]*brightness,0.0f,255.0f)),uint8_t(std::clamp(color[2]*brightness,0.0f,255.0f)),255);
++                                };
++                                float variation=0.92f+float((h>>24)&255)*0.00065f;
++                                uint32_t i0=vertex(root-side,0.80f),i1=vertex(root+side,0.80f);
++                                uint32_t i4=vertex(root+tipOffset,variation*1.08f);
++                                if(distance>8.0f) batch.grassFaces.insert(batch.grassFaces.end(),{i0,i1,i4});
++                                else {
++                                    uint32_t i2=vertex(middle-side*0.52f,variation),i3=vertex(middle+side*0.52f,variation);
++                                    batch.grassFaces.insert(batch.grassFaces.end(),{i0,i1,i2,i2,i1,i3,i2,i3,i4});
++                                }
++                            }
++                            ++tufts;
++                        }
++                        if(context.leaf && leaves.load() && leafDensity.load()>0 && leafClusters<leafBudget &&
++                            std::abs(float(localNormal.z))<0.85f && color[1]>color[0]*1.08f && color[1]>color[2]*1.08f) {
++                            float phase=float(h&1023)*0.00614f;
++                            auto leafVertex=[&](hlslpp::float3 offset,float brightness) {
++                                return appendGrassVertex(root+offset,uint8_t(std::clamp(color[0]*brightness,0.0f,255.0f)),uint8_t(std::clamp(color[1]*brightness,0.0f,255.0f)),uint8_t(std::clamp(color[2]*brightness,0.0f,255.0f)),255);
++                            };
++                            for(int l=0;l<3;++l) {
++                                float angle=phase+l*2.0944f;
++                                hlslpp::float3 along(std::cos(angle),std::sin(angle),0);
++                                hlslpp::float3 across(-std::sin(angle),std::cos(angle),0);
++                                float length=(0.15f+float((h>>(l*4))&255)*0.0006f)*fade;
++                                float sway=0.012f*std::sin(time*0.65f+phase+l);
++                                auto center=along*length*0.48f+hlslpp::float3(0,0,0.025f+sway);
++                                uint32_t base=leafVertex(hlslpp::float3(0,0,0.008f),0.65f);
++                                uint32_t left=leafVertex(center-across*length*0.30f,0.90f);
++                                uint32_t tip=leafVertex(along*length+hlslpp::float3(0,0,0.045f+sway),1.08f);
++                                uint32_t right=leafVertex(center+across*length*0.30f,0.82f);
++                                uint32_t fold=leafVertex(center+hlslpp::float3(0,0,0.020f),1.06f);
++                                batch.grassFaces.insert(batch.grassFaces.end(),{base,left,fold,left,tip,fold,tip,right,fold,right,base,fold});
++                            }
++                            ++leafClusters;
++                        }
++                        if(particles.load() && particleDensity.load()>0 && motes<moteBudget && (h%(context.leaf?13:47))==0) {
++                            float phase=float(h&1023)*0.00614f;
++                            hlslpp::float3 p=root+hlslpp::float3(std::sin(time*0.045f+phase)*0.35f,std::cos(time*0.038f+phase)*0.35f,0.6f+0.7f*(1+std::sin(time*0.030f+phase)));
++                            const float size=0.018f+0.012f*float((h>>16)&255)/255;
++                            auto right=hlslpp::mul(hlslpp::float4(size,0,0,0),invView).xyz;
++                            auto up=hlslpp::mul(hlslpp::float4(0,size,0,0),invView).xyz;
++                            uint8_t alpha=uint8_t(std::clamp(fade*(distance-1.0f)*0.5f,0.0f,1.0f)*(55+35*std::sin(time*0.18f+phase)));
++                            uint32_t c=appendVertex(p,210,231,143,alpha);
++                            uint32_t l=appendVertex(p-right,210,231,143,0),r=appendVertex(p+right,210,231,143,0);
++                            uint32_t top=appendVertex(p+up,210,231,143,0),bottom=appendVertex(p-up,210,231,143,0);
++                            batch.moteFaces.insert(batch.moteFaces.end(),{c,l,top,c,top,r,c,r,bottom,c,bottom,l});++motes;
++                        }
++            }
++        }
++        for(auto& batch:batches) {
++            if(batch.grassFaces.empty() && batch.moteFaces.empty()) continue;
++            pair.projections.resize(std::max<size_t>(pair.projections.size(),pair.projectionCount+1));
++            auto& proj=pair.projections[pair.projectionCount++];proj.reset();
++            proj.type=Projection::Type::Perspective;proj.transformsIndex=batch.projection;
++            const auto addCall=[&](std::vector<uint32_t>& faces,bool translucent) {
++                if(faces.empty()) return;
++                GameCall call{};call.callDesc=batch.source;auto& desc=call.callDesc;
++                desc.hdGenerated=true;desc.callIndex=workload.gameCallCount++;desc.triangleCount=uint32_t(faces.size()/3);
++                desc.tileCount=0;desc.textureOn=0;desc.tileIndex=0;desc.loadCount=0;
++                desc.colorCombiner.L=0x00ffffff;desc.colorCombiner.H=0xfffe793c;
++                desc.otherMode.H=G_CYC_1CYCLE|G_TP_PERSP|G_CD_DISABLE|G_AD_DISABLE;
++                desc.otherMode.L=translucent?(Z_CMP|IM_RD|FORCE_BL|ZMODE_XLU|0x00500000U):(Z_CMP|Z_UPD|AA_EN);
++                desc.geometryMode=desc.shadingSmoothMask;desc.minWorldMatrix=batch.minWorld;desc.maxWorldMatrix=batch.maxWorld;
++                desc.coversViewport=false;desc.coverPossible=false;desc.extendedFlags={};
++                desc.rdpParams.blendColor.w=0;desc.rdpParams.fogColor=hlslpp::float4(0,0,0,0);
++                call.meshDesc.faceIndicesStart=uint32_t(data.faceIndices.size());
++                data.faceIndices.insert(data.faceIndices.end(),faces.begin(),faces.end());
++                proj.addGameCall(call);++pair.gameCallCount;
++            };
++            addCall(batch.grassFaces,false);addCall(batch.moteFaces,true);
++        }
++        // Background/sky rectangles precede the world. Drawing grass before those
++        // leaves its depth behind while the sky overwrites its color. Insert only
++        // after the final world projection, before subsequent HUD/transition draws.
++        uint32_t insertion=originalProjectionCount;
++        for(uint32_t pi=0;pi<originalProjectionCount;++pi) {
++            if(pair.projections[pi].type==Projection::Type::Perspective) insertion=pi+1;
++        }
++        if(insertion<originalProjectionCount && pair.projectionCount>originalProjectionCount) {
++            const uint32_t added=pair.projectionCount-originalProjectionCount;
++            std::rotate(pair.projections.begin()+insertion,pair.projections.begin()+originalProjectionCount,pair.projections.begin()+pair.projectionCount);
++            for(auto& sprite:workload.spriteCommands)
++                if(sprite.fbPairIndex==fi && sprite.projIndex>=insertion) sprite.projIndex+=added;
++        }
++    }
++    // Per-call GPU parameter arrays are emitted in draw order. Inserting terrain
++    // before HUD projections must renumber every call to preserve that indexing.
++    uint32_t callIndex=0;
++    for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
++        auto& pair=workload.fbPairs[fi];
++        for(uint32_t pi=0;pi<pair.projectionCount;++pi) {
++            auto& proj=pair.projections[pi];
++            for(uint32_t ci=0;ci<proj.gameCallCount;++ci) proj.gameCalls[ci].callDesc.callIndex=callIndex++;
++        }
++    }
++    workload.gameCallCount=callIndex;
++    static float lastDiagnostic=-10;
++    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS") && time-lastDiagnostic>2) {
++        fprintf(stderr,"HD terrain frame: %u tufts, %u leaf clusters, %u motes, %u cells, %u cameras, %u turf calls, up=%.3f near=%.1f units=%.1f anchors=%u drift=%.8f cpu=%.3fms\n",tufts,leafClusters,motes,testedCells,camerasFound,turfCalls,maxTerrainUp,nearestTerrain,lastRenderScale,anchorChecks,maxAnchorDrift,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuBegin).count());lastDiagnostic=time;
++    }
++    static bool reported=false;
++    if(!reported && (tufts || motes)) {fprintf(stderr,"HD terrain: %u reactive grass tufts, %u forest motes\n",tufts,motes);reported=true;}
++}
++} }
+--- a/src/hle/rt64_present.h
++++ b/src/hle/rt64_present.h
+@@ -17,6 +17,7 @@
+ 
+     struct Present {
+         VI screenVI;
++        uint64_t hdCPUScreenHash = 0;
+         std::vector<uint8_t> storage;
+         std::vector<FramebufferOperation> fbOperations;
+         DebuggerFramebuffer debuggerFramebuffer;
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -3,6 +3,7 @@
+ //
+ 
+ #include "rt64_present_queue.h"
++#include "common/rt64_hd_effects.h"
+ 
+ #include "common/rt64_thread.h"
+ #include "rhi/rt64_render_hooks.h"
+@@ -435,6 +436,38 @@
+                     }
+                 }
+                 
++                bool hdCPUReplacement = false;
++                if (present.hdCPUScreenHash && HD::framebuffers.load() && HD::textures.load() && ext.textureCache) {
++                    if (auto* image = ext.textureCache->tryGetHDFramebuffer(present.hdCPUScreenHash)) {
++                        if (image->texture) {
++                            renderParams.texture = image->texture.get();
++                            renderParams.textureWidth = image->width;
++                            renderParams.textureHeight = image->height;
++                            renderParams.resolutionScale = {float(image->width) / present.screenVI.fbSize().x, float(image->height) / present.screenVI.fbSize().y};
++                            renderParams.downsamplingScale = 1;
++                            hdCPUReplacement = true;
++                        }
++                    }
++                }
++                // Never sample the mutable live depth target here: the render queue
++                // may already have drawn the next interpolation step into it.
++                if(!hdCPUReplacement && colorTarget && colorTarget->hdSceneValid && colorTarget->hdSceneDepth) {
++                    renderParams.depthTexture=colorTarget->hdSceneDepth->getResolvedTexture();
++                    renderParams.invProjection=colorTarget->hdSceneInvProjection;
++                    renderParams.depthViewport=colorTarget->hdSceneDepthViewport;
++                    renderParams.depthViewport.y=1.0f; // Aspect is already in the rendered projection.
++                    renderParams.worldLighting=colorTarget->hdSceneWorldLighting;
++                    commandList->barriers(RenderBarrierStage::GRAPHICS,RenderTextureBarrier(renderParams.depthTexture,RenderTextureLayout::SHADER_READ));
++                    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS") && framesToPresent>1 && (usingMSAA || i>0)) {
++                        static bool notedInterpolated[2]={false,false};
++                        if(!notedInterpolated[usingMSAA?1:0]) {
++                            fprintf(stderr,"HD: verified interpolated color/depth pair (%s)\n",usingMSAA?"MSAA":"no MSAA");
++                            notedInterpolated[usingMSAA?1:0]=true;
++                        }
++                    }
++                    static bool reportedHDDepth=false;
++                    if(!reportedHDDepth) {fprintf(stderr,"HD: frame-paired lighting/contact shadows active (%ux%u)\n",colorTarget->hdSceneDepth->width,colorTarget->hdSceneDepth->height);reportedHDDepth=true;}
++                }
+                 commandList->setFramebuffer(swapChainFramebuffer);
+                 commandList->clearColor();
+ 
+@@ -450,7 +483,16 @@
+ 
+                 // RT64_FRAME_DUMP: the frame shown, read back for a test (rt64_frame_dump.h).
+                 if (FrameDump *frameDump = FrameDump::get()) {
+-                    frameDump->readback(renderParams, present.presentId, uint32_t(i), uint32_t(framesToPresent));
++                    auto capture=renderParams;
++                    if(frameDump->presented) {
++                        capture.device=ext.device;capture.commandList=commandList;
++                        capture.texture=swapChainTexture;
++                        capture.textureWidth=ext.swapChain->getWidth();capture.textureHeight=ext.swapChain->getHeight();
++                        capture.textureFormat=ext.device->getCapabilities().preferredSwapChainFormat;
++                        capture.downsamplingScale=1;
++                    }
++                    frameDump->readback(capture, present.presentId, uint32_t(i), uint32_t(framesToPresent));
++                    if(frameDump->presented) commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE));
+                 }
+ 
+                 {
+--- a/src/hle/rt64_present_queue.h
++++ b/src/hle/rt64_present_queue.h
+@@ -29,6 +29,7 @@
+             RenderSwapChain *swapChain = nullptr;
+             RenderWorker *presentGraphicsWorker = nullptr;
+             WorkloadQueue *workloadQueue = nullptr;
++            TextureCache *textureCache = nullptr;
+             SharedQueueResources *sharedResources = nullptr;
+             const ShaderLibrary *shaderLibrary = nullptr;
+             UserConfiguration::GraphicsAPI createdGraphicsAPI = UserConfiguration::GraphicsAPI::OptionCount;
+@@ -57,6 +58,7 @@
+         std::unique_ptr<RenderCommandSemaphore> acquiredSemaphore;
+         std::vector<std::unique_ptr<RenderCommandSemaphore>> drawSemaphores;
+         std::unique_ptr<VIRenderer> viRenderer;
++        std::unique_ptr<RenderTarget> hdDepthSnapshot;
+         std::unique_ptr<Inspector> inspector;
+         ProfilingTimer presentProfiler = ProfilingTimer(120);
+         Timestamp presentTimestamp;
+--- a/src/hle/rt64_rdp_tmem.cpp
++++ b/src/hle/rt64_rdp_tmem.cpp
+@@ -6,6 +6,11 @@
+ 
+ #include <cassert>
+ #include <cinttypes>
++#include <array>
++#include <deque>
++#include <condition_variable>
++#include <thread>
++#include "common/rt64_hd_effects.h"
+ 
+ #include "xxHash/xxh3.h"
+ 
+@@ -85,128 +90,94 @@
+         return hash;
+     }
+ 
+-    void TextureManager::dumpTexture(uint64_t hash, State *state, const LoadTile &loadTile, uint16_t width, uint16_t height, uint32_t tlut) {
+-        if (dumpedSet.find(hash) != dumpedSet.end()) {
+-            return;
+-        }
+-
+-        // Insert into set regardless of whether the dump is successful or not.
+-        dumpedSet.insert(hash);
+-        
+-        // Dump the entirety of TMEM.
+-        char baseName[64];
+-        snprintf(baseName, sizeof(baseName), "%016" PRIx64 ".v%u", hash, TMEMHasher::CurrentHashVersion);
+-        std::filesystem::path dumpTmemPath = state->dumpingTexturesDirectory / (std::string(baseName) + ".tmem");
+-        std::ofstream dumpTmemStream(dumpTmemPath, std::ios::binary);
+-        if (dumpTmemStream.is_open()) {
+-            const char *TMEM = reinterpret_cast<const char *>(state->rdp->TMEM);
+-            dumpTmemStream.write(TMEM, RDP_TMEM_BYTES);
+-            dumpTmemStream.close();
+-        }
+-
+-        // Dump the RDRAM last loaded into the TMEM address pointed to by the tile. Required for generating hashes used by Rice.
+-        const LoadOperation &loadOp = state->rdp->rice.lastLoadOpByTMEM[loadTile.tmem];
+-        uint32_t rdramStart = loadOp.texture.address;
+-        uint32_t rdramCount = 0;
+-        uint32_t commonBytesOffset = (loadOp.tile.uls >> 2) << loadOp.texture.siz >> 1;
+-        uint32_t commonBytesPerRow = loadOp.texture.width << loadOp.texture.siz >> 1;
+-        if (loadOp.type == LoadOperation::Type::Block) {
+-            uint32_t wordCount = ((loadOp.tile.lrs - loadOp.tile.uls) >> (4 - loadOp.tile.siz)) + 1;
+-            rdramStart = loadOp.texture.address + commonBytesOffset + commonBytesPerRow * loadOp.tile.ult;
+-            rdramCount = (wordCount << 3);
+-
+-            // Increase the amount of RDRAM dumped by textures that require padding when using load block.
+-            commonBytesPerRow = std::max(commonBytesPerRow, uint32_t(loadTile.line) << 3U);
+-        }
+-        else if (loadOp.type == LoadOperation::Type::Tile) {
+-            uint32_t rowCount = 1 + ((loadOp.tile.lrt >> 2) - (loadOp.tile.ult >> 2));
+-            uint32_t tileWidth = ((loadOp.tile.lrs >> 2) - (loadOp.tile.uls >> 2));
+-            uint32_t wordsPerRow = (tileWidth >> (4 - loadOp.tile.siz)) + 1;
+-            rdramStart = loadOp.texture.address + commonBytesOffset + commonBytesPerRow * (loadOp.tile.ult >> 2);
+-            rdramCount = rowCount * commonBytesPerRow;
+-        }
+-        
+-        // Dump more RDRAM if necessary if it doesn't cover what the tile could possibly sample.
+-        uint32_t loadTileBpr = width << loadTile.siz >> 1;
+-        rdramCount = std::max(rdramCount, std::max(loadTileBpr, commonBytesPerRow) * height);
+-
+-        if (rdramCount > 0) {
+-            std::filesystem::path dumpRdramPath = state->dumpingTexturesDirectory / (std::string(baseName) + ".rice.rdram");
+-            std::ofstream dumpRdramStream(dumpRdramPath, std::ios::binary);
+-            if (dumpRdramStream.is_open()) {
+-                const char *RDRAM = reinterpret_cast<const char *>(state->RDRAM);
+-                dumpRdramStream.write(&RDRAM[rdramStart], rdramCount);
+-                dumpRdramStream.close();
+-            }
+-
+-            std::filesystem::path dumpRdramInfoPath = state->dumpingTexturesDirectory / (std::string(baseName) + ".rice.json");
+-            std::ofstream dumpRdramInfoStream(dumpRdramInfoPath);
+-            if (dumpRdramInfoStream.is_open()) {
+-                json jroot;
+-                jroot["tile"] = loadOp.tile;
+-                jroot["type"] = loadOp.type;
+-                jroot["texture"] = loadOp.texture;
+-                dumpRdramInfoStream << std::setw(4) << jroot << std::endl;
+-                dumpRdramInfoStream.close();
+-            }
+-        }
+-        
+-        // Repeat a similar process for dumping the palette.
+-        if (tlut > 0) {
+-            const bool CI4 = (loadTile.siz == G_IM_SIZ_4b);
+-            const int32_t paletteTMEM = (RDP_TMEM_WORDS >> 1) + (CI4 ? (loadTile.palette << 4) : 0);
+-            const LoadOperation &paletteLoadOp = state->rdp->rice.lastLoadOpByTMEM[paletteTMEM];
+-            uint32_t paletteBytesOffset = (paletteLoadOp.tile.uls >> 2) << paletteLoadOp.texture.siz >> 1;
+-            uint32_t paletteBytesPerRow = paletteLoadOp.texture.width << paletteLoadOp.texture.siz >> 1;
+-            const uint32_t rowCount = 1 + ((paletteLoadOp.tile.lrt >> 2) - (paletteLoadOp.tile.ult >> 2));
+-            const uint32_t wordsPerRow = ((paletteLoadOp.tile.lrs >> 2) - (paletteLoadOp.tile.uls >> 2)) + 1;
+-            uint32_t paletteRdramStart = paletteLoadOp.texture.address + paletteBytesOffset + paletteBytesPerRow * (paletteLoadOp.tile.ult >> 2);
+-            uint32_t paletteRdramCount = (rowCount - 1) * paletteBytesPerRow + (wordsPerRow << 3);
+-            if (paletteRdramCount > 0) {
+-                std::filesystem::path dumpPaletteRdramPath = state->dumpingTexturesDirectory / (std::string(baseName) + ".rice.palette.rdram");
+-                std::ofstream dumpPaletteRdramStream(dumpPaletteRdramPath, std::ios::binary);
+-                if (dumpPaletteRdramStream.is_open()) {
+-                    const char *RDRAM = reinterpret_cast<const char *>(state->RDRAM);
+-                    dumpPaletteRdramStream.write(&RDRAM[paletteRdramStart], paletteRdramCount);
+-                    dumpPaletteRdramStream.close();
++    namespace {
++        struct DumpJob {
++            uint64_t hash;
++            std::filesystem::path directory;
++            LoadTile tile;
++            uint16_t width, height;
++            uint32_t tlut;
++            bool is2D;
++            std::array<uint8_t, RDP_TMEM_BYTES> bytes;
++            std::vector<uint8_t> framebuffer;
++            uint8_t framebufferSize = 0;
++        };
++        class DumpWriter {
++            std::mutex mutex;
++            std::condition_variable changed;
++            std::deque<DumpJob> jobs;
++            bool stopping = false;
++            size_t queuedBytes = 0;
++            std::thread thread;
++            void loop() {
++                for (;;) {
++                    DumpJob job;
++                    {
++                        std::unique_lock lock(mutex);
++                        changed.wait(lock, [&] { return stopping || !jobs.empty(); });
++                        if (jobs.empty() && stopping) return;
++                        job = std::move(jobs.front());
++                        queuedBytes -= job.framebuffer.size() + RDP_TMEM_BYTES;
++                        jobs.pop_front();
++                    }
++                    try {
++                        char name[64];
++                        snprintf(name, sizeof(name), "%016" PRIx64 ".v%u", job.hash, TMEMHasher::CurrentHashVersion);
++                        if (!job.framebuffer.empty()) {
++                            const auto memory = job.directory / (std::string(name) + ".frame.rdram");
++                            const auto metadata = job.directory / (std::string(name) + ".frame.json");
++                            if (std::filesystem::exists(metadata)) continue;
++                            { std::ofstream out(memory, std::ios::binary); out.write(reinterpret_cast<const char*>(job.framebuffer.data()), job.framebuffer.size()); if (!out) continue; }
++                            json j = {{"width", job.width}, {"height", job.height}, {"size", job.framebufferSize}, {"is2D", true}, {"kind", "CPUFramebuffer"}};
++                            { std::ofstream out(metadata.string() + ".tmp"); out << j; if (!out) continue; }
++                            std::error_code ec; std::filesystem::rename(metadata.string() + ".tmp", metadata, ec);
++                            continue;
++                        }
++                        const auto memory = job.directory / (std::string(name) + ".tmem");
++                        const auto metadata = job.directory / (std::string(name) + ".tile.json");
++                        { std::ofstream out(memory.string() + ".tmp", std::ios::binary);
++                          out.write(reinterpret_cast<const char*>(job.bytes.data()), job.bytes.size());
++                          if (!out) continue; }
++                        std::error_code ec;
++                        std::filesystem::rename(memory.string() + ".tmp", memory, ec);
++                        if (ec && !std::filesystem::exists(memory)) continue;
++                        json j = {{"tile", job.tile}, {"width", job.width}, {"height", job.height}, {"is2D", job.is2D}};
++                        j["tlut"] = job.tlut == G_TT_RGBA16 ? LoadTLUT::RGBA16 : job.tlut == G_TT_IA16 ? LoadTLUT::IA16 : LoadTLUT::None;
++                        { std::ofstream out(metadata.string() + ".tmp"); out << j; if (!out) continue; }
++                        std::filesystem::rename(metadata.string() + ".tmp", metadata, ec);
++                    } catch (const std::exception& e) { fprintf(stderr, "HD capture: %s\n", e.what()); }
+                 }
+             }
+-
+-            std::filesystem::path dumpPaletteRdramInfoPath = state->dumpingTexturesDirectory / (std::string(baseName) + ".rice.palette.json");
+-            std::ofstream dumpPaletteRdramInfoStream(dumpPaletteRdramInfoPath);
+-            if (dumpPaletteRdramInfoStream.is_open()) {
+-                json jroot;
+-                jroot["tile"] = paletteLoadOp.tile;
+-                jroot["type"] = paletteLoadOp.type;
+-                jroot["texture"] = paletteLoadOp.texture;
+-                dumpPaletteRdramInfoStream << std::setw(4) << jroot << std::endl;
+-                dumpPaletteRdramInfoStream.close();
++        public:
++            DumpWriter() : thread([this] { loop(); }) {}
++            ~DumpWriter() { { std::lock_guard lock(mutex); stopping = true; } changed.notify_one(); thread.join(); }
++            bool submit(DumpJob&& job) {
++                std::unique_lock lock(mutex, std::try_to_lock);
++                if (!lock || jobs.size() >= 128 || queuedBytes + job.framebuffer.size() + RDP_TMEM_BYTES > 4 * 1024 * 1024) return false;
++                queuedBytes += job.framebuffer.size() + RDP_TMEM_BYTES;
++                jobs.push_back(std::move(job)); changed.notify_one(); return true;
+             }
+-        }
+-
+-        // Dump the parameters of the tile into a JSON file.
+-        std::filesystem::path dumpTilePath = state->dumpingTexturesDirectory / (std::string(baseName) + ".tile.json");
+-        std::ofstream dumpTileStream(dumpTilePath);
+-        if (dumpTileStream.is_open()) {
+-            json jroot;
+-            jroot["tile"] = loadTile;
+-            jroot["width"] = width;
+-            jroot["height"] = height;
+-
+-            // Serialize the TLUT into an enum instead.
+-            if (tlut == G_TT_RGBA16) {
+-                jroot["tlut"] = LoadTLUT::RGBA16;
+-            }
+-            else if (tlut == G_TT_IA16) {
+-                jroot["tlut"] = LoadTLUT::IA16;
+-            }
+-            else {
+-                jroot["tlut"] = LoadTLUT::None;
+-            }
+-
+-            dumpTileStream << std::setw(4) << jroot << std::endl;
+-            dumpTileStream.close();
+-        }
++        };
++        DumpWriter& hdDumpWriter() { static DumpWriter writer; return writer; }
++    }
++    bool captureHDFramebuffer(const std::filesystem::path& directory, uint64_t hash, const std::vector<uint8_t>& bytes, uint16_t width, uint16_t height, uint8_t size) {
++        if (!HD::capture.load() || !HD::capture2D.load() || directory.empty() || bytes.empty()) return false;
++        static std::set<uint64_t> captured;
++        if (captured.count(hash)) return true;
++        DumpJob job{hash, directory, {}, width, height, 0, true, {}};
++        job.framebuffer = bytes;
++        job.framebufferSize = size;
++        if (!hdDumpWriter().submit(std::move(job))) return false;
++        captured.insert(hash);
++        fprintf(stderr, "HD capture: CPU 2D screen %016" PRIx64 " (%ux%u)\n", hash, width, height);
++        return true;
++    }
++    void TextureManager::dumpTexture(uint64_t hash, State *state, const LoadTile &loadTile, uint16_t width, uint16_t height, uint32_t tlut) {
++        if (!HD::capture.load() || (dumpIs2D && !HD::capture2D.load()) || dumpedSet.count(hash)) return;
++        DumpJob job{hash, state->dumpingTexturesDirectory, loadTile, width, height, tlut, dumpIs2D, {}};
++        std::memcpy(job.bytes.data(), state->rdp->TMEM, RDP_TMEM_BYTES);
++        // A full queue retries on the next use rather than ever waiting for disk.
++        if (hdDumpWriter().submit(std::move(job))) dumpedSet.insert(hash);
+     }
+ 
+     void TextureManager::removeHashes(const std::vector<uint64_t> &hashes) {
+--- a/src/hle/rt64_rdp_tmem.h
++++ b/src/hle/rt64_rdp_tmem.h
+@@ -11,10 +11,12 @@
+ 
+ namespace RT64 {
+     struct State;
++    bool captureHDFramebuffer(const std::filesystem::path& directory, uint64_t hash, const std::vector<uint8_t>& bytes, uint16_t width, uint16_t height, uint8_t size);
+ 
+     struct TextureManager {
+         std::set<uint64_t> hashSet;
+         std::set<uint64_t> dumpedSet;
++        bool dumpIs2D = false;
+ 
+         void uploadEmpty(State *state, TextureCache *textureCache, uint64_t creationFrame, uint16_t width, uint16_t height, uint64_t replacementHash);
+         uint64_t uploadTMEM(State *state, const LoadTile &loadTile, TextureCache *textureCache, uint64_t creationFrame, uint16_t byteOffset, uint16_t byteCount, uint16_t width, uint16_t height, uint32_t tlut);
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "rt64_application.h"
+ #include "rt64_interpreter.h"
++#include "rt64_hd_grass.h"
+ 
+ //#define ASSERT_ON_BLENDER_EMULATION
+ #define SYNC_ON_EVERY_FB_PAIR 0
+@@ -674,6 +675,41 @@
+             colorFb->lastWriteTimestamp = writeTimestamp;
+             framebufferManager.changeRAM(colorFb, colorFb->addressStart, colorFb->addressStart + colorFbBytes);
+ 
++            if (fbPair.depthWrite) colorFb->hdHas3D = true;
++            if (fbPair.depthWrite && depthFb) {
++                uint32_t bestTriangles = 0;
++                for (uint32_t pi = 0; pi < fbPair.projectionCount; ++pi) {
++                    const auto& projection = fbPair.projections[pi];
++                    if (projection.type != Projection::Type::Perspective) continue;
++                    uint32_t triangles = 0;
++                    for (uint32_t ci = 0; ci < projection.gameCallCount; ++ci) triangles += projection.gameCalls[ci].callDesc.triangleCount;
++                    const auto t = projection.transformsIndex;
++                    if (triangles > bestTriangles && t < workload.drawData.projTransforms.size()) {
++                        bestTriangles = triangles;
++                        fbPair.hdProjectionIndex = t;
++                        fbPair.hdDepthAddress = depthFb->addressStart;
++                        fbPair.hdInvProjection = hlslpp::inverse(workload.drawData.projTransforms[t]);
++                        const auto& vp = workload.drawData.rspViewports[t];
++                        const auto& matrix = workload.drawData.projTransforms[t];
++                        const float denominator = float(matrix[2][2] + matrix[2][3]);
++                        const float worldScale = std::abs(denominator) > 1e-7f ? std::max(1.0f, std::abs(float(matrix[3][2]) / denominator)) : 1.0f;
++                        fbPair.hdDepthViewport = hlslpp::float4(worldScale, 1, vp.scale.z, vp.translate.z);
++                        fbPair.hdWorldLighting = false;
++                        for (const auto& entry : workload.physicalAddressTransformMap) {
++                            HD::Camera camera;
++                            if (entry.second != t || !HD::readCamera(entry.first, camera)) continue;
++                            const auto& m = camera.view;
++                            const auto view = hlslpp::float4x4(m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15]);
++                            const auto scale = hlslpp::float4x4(worldScale,0,0,0,0,worldScale,0,0,0,0,worldScale,0,0,0,0,1);
++                            fbPair.hdInvProjection = hlslpp::inverse(hlslpp::mul(hlslpp::mul(view,scale), matrix));
++                            fbPair.hdDepthViewport.x = 1;
++                            fbPair.hdWorldLighting = true;
++                            break;
++                        }
++                        fbPair.hdProjectionValid = true;
++                    }
++                }
++            }
+             bool depthWrite = fbPair.depthWrite && (depthFb != nullptr);
+             if (depthWrite && (depthWriteWidth > 0)) {
+                 uint32_t depthFbBytes = depthFb->imageRowBytes(depthWriteWidth) * depthFb->height;
+@@ -764,6 +800,7 @@
+                 return;
+             }
+ 
++            textureManager.dumpIs2D = !drawCall.rect.isNull();
+             if (!callTile.tileCopyUsed) {
+                 if (callTile.tmemHashOrID != 0) {
+                     textureManager.uploadEmpty(this, ext.textureCache, workload.submissionFrame, callTile.sampleWidth, callTile.sampleHeight, callTile.tmemHashOrID);
+@@ -1032,6 +1069,8 @@
+     }
+ 
+     void State::listProcessBegin() {
++        // After rendering starts, CPU writes include live framebuffer transitions.
++        hdCPUOnlyBoot = false;
+         dlCpuProfiler.start();
+     }
+ 
+@@ -1232,6 +1271,49 @@
+             }
+         }
+ 
++        if (HD::grass.load() || HD::particles.load() || HD::leaves.load() || HD::water.load()) {
++            // Texture uploads happen later, after GPU framebuffer dependencies. Replay only the
++            // CPU TMEM loads to identify reviewed CI4 turf without changing upload hashes or state.
++            std::array<uint8_t, RDP_TMEM_BYTES> savedTMEM;
++            std::memcpy(savedTMEM.data(), rdp->TMEM, savedTMEM.size());
++            uint32_t cursor = uint32_t(workload.drawRanges.loadOperations.first);
++            for (uint32_t fi = 0; fi < workload.fbPairCount; ++fi) {
++                const auto& pair = workload.fbPairs[fi];
++                for (uint32_t pi = 0; pi < pair.projectionCount; ++pi) {
++                    const auto& projection = pair.projections[pi];
++                    for (uint32_t ci = 0; ci < projection.gameCallCount; ++ci) {
++                        const auto& call = projection.gameCalls[ci].callDesc;
++                        const uint32_t end = call.loadIndex + call.loadCount;
++                        if (call.loadCount) while (cursor < end) {
++                            const auto& op = workload.drawData.loadOperations[cursor++];
++                            switch (op.type) {
++                            case LoadOperation::Type::Block: rdp->loadBlockOperation(op.tile, op.texture, false); break;
++                            case LoadOperation::Type::Tile: rdp->loadTileOperation(op.tile, op.texture, false); break;
++                            case LoadOperation::Type::TLUT: rdp->loadTLUTOperation(op.tile, op.texture, false); break;
++                            }
++                        }
++                        for (uint32_t ti = 0; ti < call.tileCount; ++ti) {
++                            auto& tile = workload.drawData.callTiles[call.tileIndex + ti];
++                            if (projection.type != Projection::Type::Perspective || !tile.valid || tile.tileCopyUsed) continue;
++                            const bool ci4=tile.loadTile.fmt==G_IM_FMT_CI && tile.loadTile.siz==G_IM_SIZ_4b && tile.loadTile.line==4;
++                            const bool waterI4=tile.loadTile.fmt==G_IM_FMT_I && tile.loadTile.siz==G_IM_SIZ_4b && (tile.loadTile.line==2 || tile.loadTile.line==4);
++                            if(!ci4 && !waterI4)continue;
++                            const uint16_t width=ci4?64:uint16_t(tile.loadTile.line*16);
++                            const uint16_t height=ci4?64:uint16_t(tile.loadTile.maskt?std::min(64,1<<tile.loadTile.maskt):tile.sampleHeight);
++                            const auto hash = TMEMHasher::hash(reinterpret_cast<const uint8_t*>(rdp->TMEM), tile.loadTile, width, height, tile.tlut, TMEMHasher::CurrentHashVersion);
++                            tile.hdTurf = HD::turfTexture(hash);
++                            tile.hdLeaves = HD::leafTexture(hash);
++                            tile.hdWater = HD::waterTexture(hash);
++                            tile.hdTurfHash = hash;
++                            if(tile.hdTurf || tile.hdLeaves) HD::rememberTurf(hash,reinterpret_cast<const uint8_t*>(rdp->TMEM),tile.loadTile.line,tile.loadTile.tmem,tile.loadTile.palette);
++                        }
++                    }
++                }
++            }
++            std::memcpy(rdp->TMEM, savedTMEM.data(), savedTMEM.size());
++            HD::generateTerrainDetails(workload,ext.userConfig->developerMode);
++        }
++
+         // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
+         const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
+         const bool scaleLOD = ext.enhancementConfig->textureLOD.scale;
+@@ -1250,7 +1332,7 @@
+                     auto &debuggerDesc = gameCall.debuggerDesc;
+                     auto &meshDesc = gameCall.meshDesc;
+                     auto &shaderDesc = gameCall.shaderDesc;
+-                    lerpDesc.enabled = true;
++                    lerpDesc.enabled = !callDesc.hdGenerated;
+                     debuggerDesc.highlightColor = 0;
+ 
+ #               if SCRIPT_ENABLED
+@@ -1258,8 +1340,10 @@
+ #               endif
+ 
+                     if (proj.usesViewport()) {
+-                        meshDesc.faceIndicesStart = faceIndex;
+-                        faceIndex += callDesc.triangleCount * 3;
++                        if (!callDesc.hdGenerated) {
++                            meshDesc.faceIndicesStart = faceIndex;
++                            faceIndex += callDesc.triangleCount * 3;
++                        }
+                     }
+                     else {
+                         meshDesc.rawVertexStart = rawVertexIndex;
+@@ -1418,6 +1502,25 @@
+                     // threshold of 0 and keeps every pixel, as a covered pixel is on a console, with no change to its
+                     // shader. A dithered compare (a random threshold) is left as it was.
+                     interop::RDPParams rdpParams = gameCall.callDesc.rdpParams;
++                    rdpParams.convertKPad[0]=0;rdpParams.convertKPad[1]=0;
++                    bool waterMaterial=false;
++                    for(uint32_t tile=0;tile<callDesc.tileCount;++tile) waterMaterial|=workload.drawData.callTiles[callDesc.tileIndex+tile].hdWater;
++                    if(HD::water.load() && waterMaterial && proj.type==Projection::Type::Perspective && callDesc.triangleCount>0) {
++                        static bool notedWater=false;
++                        if(!notedWater && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {fprintf(stderr,"HD: reviewed water ripples/environment reflection active\n");notedWater=true;}
++                        rdpParams.convertKPad[0]=0x57415452;
++                        rdpParams.convertKPad[1]=int(HD::waterStrength.load()*1000);
++                        rdpParams.keyCenterPad=HD::seconds();
++                        hlslpp::float3 positions[3];
++                        for(int k=0;k<3;++k) {
++                            auto idx=workload.drawData.faceIndices[meshDesc.faceIndicesStart+k];
++                            auto p=hlslpp::float4(workload.drawData.posFloats[idx*3],workload.drawData.posFloats[idx*3+1],workload.drawData.posFloats[idx*3+2],1);
++                            positions[k]=hlslpp::mul(hlslpp::mul(p,workload.drawData.worldTransforms[workload.drawData.worldIndices[idx]]),workload.drawData.viewTransforms[proj.transformsIndex]).xyz;
++                        }
++                        auto normal=hlslpp::cross(positions[1]-positions[0],positions[2]-positions[0]);
++                        auto eye=-(positions[0]+positions[1]+positions[2])/3.0f;
++                        rdpParams.keyScalePad=std::clamp(std::abs(float(hlslpp::dot(normal,eye)))/std::max(1e-6f,std::sqrt(float(hlslpp::dot(normal,normal)*hlslpp::dot(eye,eye)))),0.0f,1.0f);
++                    }
+                     if ((callDesc.otherMode.alphaCompare() == G_AC_THRESHOLD) && callDesc.otherMode.alphaCvgSel() &&
+                         !callDesc.otherMode.cvgXAlpha())
+                     {
+@@ -2278,6 +2381,7 @@
+         Present &present = ext.presentQueue->presents[presentCursor];
+         present.fbOperations.clear();
+         present.storage.clear();
++        present.hdCPUScreenHash = 0;
+ 
+         const bool presentEarly = !ext.presentQueue->viewRDRAM && (ext.enhancementConfig->presentation.mode == EnhancementConfiguration::Presentation::Mode::PresentEarly);
+         const uint32_t screenFbAddress = newVI.fbAddress();
+@@ -2379,6 +2483,18 @@
+                 present.storage.resize(screenFbBytes);
+                 memcpy(present.storage.data(), &RDRAM[screenFbAddress], screenFbBytes);
+                 uint64_t newScreenHash = XXH3_64bits(present.storage.data(), screenFbBytes);
++                if (HD::framebuffers.load() && !screenFb && (hdCPUOnlyBoot || !HD::gameplay.load())) {
++                    const uint64_t hash = newScreenHash ^ 0x4844435055494D47ULL ^ (uint64_t(screenFbSize.x) << 32) ^ (uint64_t(screenFbSize.y) << 8) ^ screenFbSiz;
++                    present.hdCPUScreenHash = hash;
++                    static uint64_t previousCPUHash = 0;
++                    static uint32_t stableCPUFrames = 0;
++                    stableCPUFrames = hash == previousCPUHash ? stableCPUFrames + 1 : 0;
++                    previousCPUHash = hash;
++                    if (stableCPUFrames >= 8 && !dumpingTexturesDirectory.empty()) {
++                        captureHDFramebuffer(dumpingTexturesDirectory, hash, present.storage, screenFbSize.x, screenFbSize.y, screenFbSiz);
++                        textureManager.uploadEmpty(this, ext.textureCache, workloadCounter, screenFbSize.x, screenFbSize.y, hash);
++                    }
++                }
+                 screenChangesMade = (newScreenHash != lastScreenHash);
+ #           if defined(__EMSCRIPTEN__)
+                 // A shown framebuffer whose RAM changed to what render to RAM copied into it is the frame already shown,
+--- a/src/hle/rt64_state.h
++++ b/src/hle/rt64_state.h
+@@ -69,6 +69,7 @@
+         };
+ 
+         uint8_t *RDRAM;
++        bool hdCPUOnlyBoot = true;
+ 
+         // Optional (the runtime's, or nullptr): [0] counts the display lists the runtime has had read in full, and the
+         // interpreter stores in [1 + offset / 256], for each 256 bytes of RDRAM's first 8 MB it reads a command from, the
+--- a/src/hle/rt64_workload_queue.cpp
++++ b/src/hle/rt64_workload_queue.cpp
+@@ -3,6 +3,7 @@
+ //
+ 
+ #include "rt64_workload_queue.h"
++#include "common/rt64_hd_effects.h"
+ 
+ #include "common/rt64_thread.h"
+ 
+@@ -579,6 +580,8 @@
+         FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
+         RenderTargetManager &targetManager = ext.sharedResources->renderTargetManager;
+         const bool usingMSAA = (targetManager.multisampling.sampleCount > 1);
++        std::unordered_set<RenderTarget*> hdSceneTargets;
++        const bool captureHDScene = HD::lighting.load()>0 || HD::shadows.load()>0 || HD::bloom.load()>0 || HD::ao.load()>0;
+ 
+         rendererCPUProfiler.start();
+ 
+@@ -1108,6 +1111,29 @@
+                     
+                     framebufferRenderer->recordFramebuffer(ext.workloadGraphicsWorker, framebufferIndex++);
+ 
++                    if(colorTarget && hdSceneTargets.insert(colorTarget).second) colorTarget->hdSceneValid=false;
++                    if(colorTarget && colorImg.formatChanged) colorTarget->hdSceneValid=false;
++                    if(captureHDScene && colorTarget && depthTarget && fbPair.hdProjectionValid &&
++                        colorTarget->width==depthTarget->width && colorTarget->height==depthTarget->height) {
++                        if(!colorTarget->hdSceneDepth) colorTarget->hdSceneDepth=std::make_unique<RenderTarget>(0,Framebuffer::Type::Color,RenderMultisampling{},false);
++                        auto& snapshot=*colorTarget->hdSceneDepth;
++                        snapshot.resize(ext.workloadGraphicsWorker,depthTarget->width,depthTarget->height);
++                        snapshot.copyFromTarget(ext.workloadGraphicsWorker,depthTarget,0,0,depthTarget->width,depthTarget->height,ext.shaderLibrary,true);
++                        colorTarget->hdSceneInvProjection=fbPair.hdInvProjection;
++                        colorTarget->hdSceneDepthViewport=fbPair.hdDepthViewport;
++                        // The depth copy belongs to this interpolated draw, including
++                        // its aspect correction. Carry the same camera into lighting.
++                        const auto hdT=fbPair.hdProjectionIndex;
++                        if(hdT<workload.drawData.modViewProjTransforms.size()) {
++                            const auto correction=hlslpp::mul(hlslpp::inverse(workload.drawData.modViewProjTransforms[hdT]),workload.drawData.viewProjTransforms[hdT]);
++                            colorTarget->hdSceneInvProjection=hlslpp::mul(correction,fbPair.hdInvProjection);
++                        }
++                        colorTarget->hdSceneWorldLighting=fbPair.hdWorldLighting;
++                        colorTarget->hdSceneValid=true;
++                        ext.workloadGraphicsWorker->commandList->barriers(RenderBarrierStage::GRAPHICS,RenderTextureBarrier(snapshot.getResolvedTexture(),RenderTextureLayout::SHADER_READ));
++                    }
++
++
+                     // Transition the render targets in case the present queue will show them so it doesn't have to perform transitions.
+                     if (colorTarget != nullptr && depthTarget != nullptr) {
+                         RenderTextureBarrier textureBarriers[] = {
+@@ -1126,6 +1152,15 @@
+                     if (usingMSAA && (overrideTarget != nullptr) && (w == overrideTargetWorkload) && ((uint32_t)overrideTargetFbPairIndex == f)) {
+                         overrideTarget->resize(ext.workloadGraphicsWorker, colorTarget->width, colorTarget->height);
+                         overrideTarget->resolveFromTarget(ext.workloadGraphicsWorker, colorTarget, ext.shaderLibrary);
++                        // Transfer the completed frame's snapshot along with its color.
++                        // The old slot returns to the producer for reuse; no extra copy,
++                        // CPU readback or synchronization beyond the color-frame fence.
++                        overrideTarget->hdSceneDepth.swap(colorTarget->hdSceneDepth);
++                        overrideTarget->hdSceneValid=colorTarget->hdSceneValid;
++                        overrideTarget->hdSceneInvProjection=colorTarget->hdSceneInvProjection;
++                        overrideTarget->hdSceneDepthViewport=colorTarget->hdSceneDepthViewport;
++                        overrideTarget->hdSceneWorldLighting=colorTarget->hdSceneWorldLighting;
++                        colorTarget->hdSceneValid=false;
+                     }
+ 
+                     const uint64_t writeTimestamp = fbManager.nextWriteTimestamp();
+@@ -1135,6 +1170,17 @@
+                         colorFb->lastWriteType = Framebuffer::Type::Color;
+                         colorFb->lastWriteFmt = colorImg.fmt;
+                         colorFb->lastWriteTimestamp = writeTimestamp;
++                        if (colorFb->hdSceneFrame != workload.submissionFrame) {
++                            colorFb->hdProjectionValid = false;
++                            colorFb->hdSceneFrame = workload.submissionFrame;
++                        }
++                        if (fbPair.hdProjectionValid) {
++                            colorFb->hdProjectionValid = true;
++                            colorFb->hdDepthAddress = fbPair.hdDepthAddress;
++                            colorFb->hdInvProjection = fbPair.hdInvProjection;
++                            colorFb->hdDepthViewport = fbPair.hdDepthViewport;
++                            colorFb->hdWorldLighting = fbPair.hdWorldLighting;
++                        }
+                         depthFbRect = fbPair.drawDepthRect;
+                     }
+                     else {
+@@ -1173,6 +1219,10 @@
+             queryPool->queryResults();
+             const uint64_t *frameTimestamps = queryPool->getResults();
+             rendererGPUProfiler.log(double(frameTimestamps[1] - frameTimestamps[0]) / 1000000.0);
++            if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
++                static float lastGPU=-10;float now=HD::seconds();
++                if(now-lastGPU>2) {fprintf(stderr,"HD renderer: scene GPU %.3fms, effects quality %u\n",double(frameTimestamps[1]-frameTimestamps[0])/1000000.0,HD::effectQuality.load());lastGPU=now;}
++            }
+ #       endif
+ 
+             // Indicate to the texture cache it's safe to delete the textures if no locks are active.
+--- a/src/render/rt64_descriptor_sets.h
++++ b/src/render/rt64_descriptor_sets.h
+@@ -768,12 +768,14 @@
+     };
+ 
+     struct VideoInterfaceDescriptorSet : RenderDescriptorSetBase {
++        uint32_t gDepth;
+         uint32_t gInput;
+         uint32_t gSampler;
+ 
+         VideoInterfaceDescriptorSet(const RenderSampler *sampler, RenderDevice *device = nullptr) {
+             builder.begin();
+             gInput = builder.addTexture(1);
++            gDepth = builder.addTexture(3);
+             gSampler = builder.addImmutableSampler(2, &sampler);
+             builder.end();
+ 
+--- a/src/render/rt64_render_target.cpp
++++ b/src/render/rt64_render_target.cpp
+@@ -38,6 +38,8 @@
+     }
+ 
+     void RenderTarget::releaseTextures() {
++        hdSceneValid = false;
++        hdSceneDepth.reset();
+         textureView.reset();
+         resolvedTextureView.reset();
+         texture.reset();
+@@ -155,7 +157,7 @@
+         }
+     }
+     
+-    void RenderTarget::copyFromTarget(RenderWorker *worker, RenderTarget *src, int32_t x, int32_t y, int32_t width, int32_t height, const ShaderLibrary *shaderLibrary) {
++    void RenderTarget::copyFromTarget(RenderWorker *worker, RenderTarget *src, int32_t x, int32_t y, int32_t width, int32_t height, const ShaderLibrary *shaderLibrary, bool linearDepth) {
+         assert(worker != nullptr);
+         assert(src != nullptr);
+         assert(format != src->format);
+@@ -209,6 +211,7 @@
+ 
+         interop::RenderTargetCopyCB copyCB;
+         copyCB.usesHDR = usesHDR;
++        copyCB.linearDepth = linearDepth;
+ 
+         // Record the drawing command.
+         RenderViewport targetViewport = RenderViewport(float(left), float(top), float(right - left), float(bottom - top));
+--- a/src/render/rt64_render_target.h
++++ b/src/render/rt64_render_target.h
+@@ -51,6 +51,14 @@
+         bool resolvedTextureDirty = false;
+         bool usesHDR = false;
+ 
++        // Depth and camera metadata travel with this exact color image, including
++        // interpolated images. A shared live depth target may already be another frame.
++        std::unique_ptr<RenderTarget> hdSceneDepth;
++        hlslpp::float4x4 hdSceneInvProjection = hlslpp::float4x4::identity();
++        hlslpp::float4 hdSceneDepthViewport = {1,1,1,0};
++        bool hdSceneValid = false;
++        bool hdSceneWorldLighting = false;
++
+         RenderTarget(uint32_t addressForName, Framebuffer::Type type, const RenderMultisampling &multisampling, bool usesHDR);
+         ~RenderTarget();
+         void releaseTextures();
+@@ -61,7 +69,7 @@
+         void setupColorFramebuffer(RenderWorker *worker);
+         void setupResolveFramebuffer(RenderWorker *worker);
+         void setupDepthFramebuffer(RenderWorker *worker);
+-        void copyFromTarget(RenderWorker *worker, RenderTarget *src, int32_t x, int32_t y, int32_t width, int32_t height, const ShaderLibrary *shaderLibrary);
++        void copyFromTarget(RenderWorker *worker, RenderTarget *src, int32_t x, int32_t y, int32_t width, int32_t height, const ShaderLibrary *shaderLibrary, bool linearDepth = false);
+         void resolveFromTarget(RenderWorker *worker, RenderTarget *src, const ShaderLibrary *shaderLibrary);
+         void copyFromChanges(RenderWorker *worker, const FramebufferChange &fbChange, uint32_t fbWidth, uint32_t fbHeight, uint32_t rowStart, const ShaderLibrary *shaderLibrary);
+         void clearColorTarget(RenderWorker *worker);
+--- a/src/render/rt64_texture_cache.cpp
++++ b/src/render/rt64_texture_cache.cpp
+@@ -1485,6 +1485,41 @@
+         uploadQueueChanged.notify_all();
+     }
+ 
++    Texture* TextureCache::tryGetHDFramebuffer(uint64_t hash) {
++        std::unique_lock lock(textureMapMutex, std::try_to_lock);
++        if (!lock || !textureMap.replacementMapEnabled) return nullptr;
++        const auto it = textureMap.hashMap.find(hash);
++        if (it == textureMap.hashMap.end()) return nullptr;
++        return textureMap.textureReplacements[it->second];
++    }
++
++    bool TextureCache::tryMergeHD(const std::filesystem::path& directory, std::unordered_map<uint64_t, ReplacementResolvedPath>& paths) {
++        std::unique_lock batch(replacementBatchMutex, std::try_to_lock);
++        if (!batch) return false;
++        std::unique_lock mapLock(textureMapMutex, std::try_to_lock);
++        if (!mapLock) return false;
++        std::unique_lock queueLock(uploadQueueMutex, std::try_to_lock);
++        if (!queueLock) return false;
++        auto& replacements = textureMap.replacementMap;
++        if (replacements.replacementDirectories.empty() || replacements.replacementDirectories[0].dirOrZipPath != directory) return false;
++        auto& target = replacements.fileSystemResolvedPaths[0];
++        for (unsigned n = 0; n < 32 && !paths.empty(); ++n) {
++            auto it = paths.begin();
++            auto existing = target.find(it->first);
++            if (existing == target.end() || existing->second.relativePath != it->second.relativePath) {
++                target[it->first] = it->second;
++                auto loaded = textureMap.hashMap.find(it->first);
++                if (loaded != textureMap.hashMap.end()) {
++                    const auto* texture = textureMap.textures[loaded->second];
++                    addResolvedPaths(it->first, texture->width, texture->height, texture->tlut, texture->loadTile, texture->bytesTMEM, texture->decodeTMEM, resolvedPathQueue);
++                }
++            }
++            paths.erase(it);
++        }
++        uploadQueueChanged.notify_all();
++        return paths.empty();
++    }
++
+     bool TextureCache::loadReplacementDirectory(const ReplacementDirectory &replacementDirectory) {
+         return loadReplacementDirectories({ replacementDirectory });
+     }
+--- a/src/render/rt64_texture_cache.h
++++ b/src/render/rt64_texture_cache.h
+@@ -247,8 +247,10 @@
+         bool useTexture(uint64_t hash, uint64_t submissionFrame, uint32_t &textureIndex);
+         bool addReplacement(uint64_t hash, const std::string &relativePath, ReplacementShift shift);
+         bool hasReplacement(uint64_t hash);
++        Texture* tryGetHDFramebuffer(uint64_t hash);
+         void clearReplacementDirectories();
+         void reloadReplacements(bool clearQueue, uint64_t exclusiveDbHash = 0);
++        bool tryMergeHD(const std::filesystem::path& directory, std::unordered_map<uint64_t, ReplacementResolvedPath>& paths);
+         bool loadReplacementDirectory(const ReplacementDirectory &replacementDirectory);
+         bool loadReplacementDirectories(const std::vector<ReplacementDirectory> &replacementDirectories);
+         bool saveReplacementDatabase();
+--- a/src/render/rt64_vi_renderer.cpp
++++ b/src/render/rt64_vi_renderer.cpp
+@@ -3,6 +3,8 @@
+ //
+ 
+ #include "rt64_vi_renderer.h"
++#include "common/rt64_hd_effects.h"
++#include <chrono>
+ 
+ #include "shared/rt64_hlsl.h"
+ #include "shared/rt64_video_interface.h"
+@@ -73,6 +75,8 @@
+ 
+         descriptorSet->setTexture(descriptorSet->gInput, p.texture, RenderTextureLayout::SHADER_READ);
+ 
++        descriptorSet->setTexture(descriptorSet->gDepth, p.depthTexture ? p.depthTexture : p.texture, RenderTextureLayout::SHADER_READ);
++
+         RenderViewport viewport;
+         RenderRect scissor;
+         getViewportAndScissor(p.swapChain, *p.vi, p.resolutionScale, p.downsamplingScale, p.removeBlackBorders, viewport, scissor);
+@@ -83,6 +87,15 @@
+         pushConstants.videoResolution = computeHDSize(hlslpp::float2(p.vi->fbSize()), p.resolutionScale, p.downsamplingScale);
+         pushConstants.textureResolution = { float(p.textureWidth), float(p.textureHeight) };
+         pushConstants.gamma = p.vi->gamma();
++        pushConstants.bloomStrength = HD::bloom.load();
++        pushConstants.lightStrength = HD::lighting.load();
++        pushConstants.shadowStrength = HD::shadows.load();
++        pushConstants.hasDepth = p.depthTexture ? ((p.worldLighting ? 2u : 1u) | ((HD::effectQuality.load() & 3u)<<2) | (uint32_t(std::clamp(HD::ao.load(),0.0f,1.0f)*255.0f)<<8)) : 0;
++        pushConstants.invProjection = p.invProjection;
++        pushConstants.depthViewport = p.depthViewport;
++        static_assert(sizeof(interop::VideoInterfaceCB) <= 128, "VI push constants exceed the portable minimum");
++        static const auto start = std::chrono::steady_clock::now();
++        pushConstants.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+ 
+         // The rows before the VI's origin, which a console never shows, in the texture's coordinates: the shader draws them
+         // as the origin's row (VIRenderer::RenderParams::rowsBeforeOrigin).
+--- a/src/render/rt64_vi_renderer.h
++++ b/src/render/rt64_vi_renderer.h
+@@ -21,6 +21,10 @@
+             RenderDevice *device = nullptr;
+             RenderCommandList *commandList = nullptr;
+             RenderTexture *texture = nullptr;
++            RenderTexture *depthTexture = nullptr;
++            bool worldLighting = false;
++            hlslpp::float4x4 invProjection = hlslpp::float4x4::identity();
++            hlslpp::float4 depthViewport = hlslpp::float4(0, 0, 1, 0);
+             const RenderSwapChain *swapChain = nullptr;
+             const ShaderLibrary *shaderLibrary = nullptr;
+             RenderFormat textureFormat = RenderFormat::UNKNOWN;
+--- a/src/shaders/RtCopyDepthToColorPS.hlsl
++++ b/src/shaders/RtCopyDepthToColorPS.hlsl
+@@ -39,6 +39,10 @@
+     float inputDepth = gInput.Load(uint3(pos.xy, 0));
+ #endif
+     
++    if (gConstants.linearDepth != 0) {
++        uint bits = asuint(inputDepth);
++        return float4(bits & 255, (bits >> 8) & 255, (bits >> 16) & 255, bits >> 24) / 255.0f;
++    }
+     uint depth16 = FloatToDepth16(inputDepth, 0.0f);
+     return RGBA16ToFloat4(depth16);
+ }
+\ No newline at end of file
+--- a/src/shaders/VideoInterfacePS.hlsl
++++ b/src/shaders/VideoInterfacePS.hlsl
+@@ -7,6 +7,7 @@
+ [[vk::push_constant]] ConstantBuffer<VideoInterfaceCB> gConstants : register(b0);
+ Texture2D<float4> gInput : register(t1);
+ SamplerState gSampler : register(s2);
++Texture2D<float4> gDepth : register(t3);
+ 
+ // Limit texture sampling to the area the VI can sample of the texture.
+ 
+@@ -42,10 +43,130 @@
+     return SampleInput(uvTexspace / gConstants.textureResolution);
+ }
+ 
++float ReadDepth(float2 uv) {
++    uint w, h; gDepth.GetDimensions(w, h);
++    uint2 pixel = min(uint2(saturate(uv) * float2(w, h)), uint2(w - 1, h - 1));
++    uint4 bytes = uint4(round(gDepth.Load(int3(pixel, 0)) * 255.0f));
++    return asfloat(bytes.x | (bytes.y << 8) | (bytes.z << 16) | (bytes.w << 24));
++}
++// Reconstruct camera-space positions from the matching scene projection and N64 viewport depth range.
++float3 ViewPosition(float2 uv) {
++    float depth = ReadDepth(uv);
++    float clipZ = (depth - gConstants.depthViewport.w) / max(abs(gConstants.depthViewport.z), 1e-6f);
++    float2 ndc = uv * gConstants.textureResolution / gConstants.videoResolution * 2.0f - 1.0f;
++    ndc.x *= max(gConstants.depthViewport.y, 1.0f);
++    float4 p = mul(gConstants.invProjection, float4(ndc.x, -ndc.y, clipZ, 1));
++    return p.xyz / ((abs(p.w) > 1e-6f ? p.w : 1e-6f) * max(gConstants.depthViewport.x, 1.0f));
++}
++static const float3 BloomKernel[16]={
++    float3(0.17677670f,0.00000000f,0.92484881f),
++    float3(-0.22577219f,0.20682582f,0.79106511f),
++    float3(0.03455805f,-0.39377118f,0.67663385f),
++    float3(0.28457122f,0.37117276f,0.57875560f),
++    float3(-0.52222319f,-0.09237393f,0.49503590f),
++    float3(0.49469539f,-0.31468471f,0.42342664f),
++    float3(-0.16546593f,0.61552500f,0.36217600f),
++    float3(-0.31556147f,-0.60759440f,0.30978555f),
++    float3(0.68464216f,0.25003022f,0.26497362f),
++    float3(-0.71225609f,0.29400896f,0.22664395f),
++    float3(0.34335450f,-0.73372862f,0.19385884f),
++    float3(0.25373024f,0.80893199f,0.16581626f),
++    float3(-0.76474589f,-0.44318588f,0.14183016f),
++    float3(0.89713398f,-0.19723239f,0.12131376f),
++    float3(-0.54750691f,0.77877223f,0.10376516f),
++    float3(-0.12648677f,-0.97608970f,0.08875505f)
++};
++float3 Bright(float2 uv) {
++    float3 c = pow(saturate(SampleInput(uv).rgb), 2.2f);
++    float luminance = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
++    // Soft knee removes hard threshold rings around highlights.
++    return c * smoothstep(0.35f, 0.75f, luminance);
++}
++float4 Effects(float2 uv, float4 color) {
++    const float2 texel = 1.0f / gConstants.textureResolution;
++    const uint depthMode=gConstants.hasDepth & 3;
++    const uint quality=(gConstants.hasDepth>>2)&3;
++    const float aoStrength=float((gConstants.hasDepth>>8)&255)/255.0f;
++    const int bloomSamples=quality==0?4:(quality==1?8:16);
++    const int shadowSamples=quality==0?2:(quality==1?4:8);
++    if (depthMode != 0 && (gConstants.lightStrength > 0 || gConstants.shadowStrength > 0 || aoStrength > 0)) {
++        float z = ReadDepth(uv);
++        if (z > 0.0f && z < 0.99999f) {
++            float3 p = ViewPosition(uv);
++            const float2 stepUV = texel * 2.0f;
++            float3 left = ViewPosition(uv - float2(stepUV.x, 0));
++            float3 right = ViewPosition(uv + float2(stepUV.x, 0));
++            float3 up = ViewPosition(uv - float2(0, stepUV.y));
++            float3 down = ViewPosition(uv + float2(0, stepUV.y));
++            // The shorter difference avoids normals spanning an occlusion edge.
++            float3 dx = abs(left.z-p.z) < abs(right.z-p.z) ? p-left : right-p;
++            float3 dy = abs(up.z-p.z) < abs(down.z-p.z) ? p-up : down-p;
++            float3 n = cross(dx, dy);
++            float n2 = dot(n,n);
++            if (n2 > 1e-12f && all(isfinite(p))) {
++                n *= rsqrt(n2);
++                float3 toEye = float3(0,0,1);
++                if (depthMode == 2) {
++                    float4 camera = mul(gConstants.invProjection, float4(0,0,1,0));
++                    toEye = normalize(camera.xyz/camera.w-p);
++                }
++                if (dot(n,toEye) < 0) n = -n;
++                // Reuse the normal reconstruction's four neighbors for inexpensive
++                // local AO. Range rejection prevents halos across depth discontinuities.
++                if(aoStrength>0) {
++                    float3 neighbors[4]={left,right,up,down};
++                    float ao=0;
++                    [unroll] for(int a=0;a<4;++a) {
++                        float3 delta=neighbors[a]-p;
++                        float distance=length(delta);
++                        ao+=saturate((dot(delta,n)-0.012f)/max(distance,0.025f))*saturate(1-distance/0.65f);
++                    }
++                    color.rgb*=1-aoStrength*saturate(ao*0.65f)*0.55f;
++                }
++                float3 light = depthMode == 2
++                    ? normalize(float3(-0.45f+0.20f*sin(gConstants.time*0.14f),0.30f,0.80f))
++                    : normalize(float3(-0.45f+0.20f*sin(gConstants.time*0.14f),0.65f,0.75f));
++                float diffuse = saturate(dot(n, light));
++                float factor = 1.0f + gConstants.lightStrength * (diffuse - 0.45f) * 0.65f;
++                color.rgb *= factor * lerp(float3(1,1,1), float3(1.04f,1.01f,0.96f), gConstants.lightStrength*diffuse);
++                if (gConstants.shadowStrength > 0) {
++                    float occlusion = 0;
++                    [loop] for (int i=1; i<=shadowSamples; ++i) {
++                        float2 offset = light.xy * texel * (float(i)*20.0f/float(shadowSamples));
++                        float3 q = ViewPosition(uv + offset);
++                        float gap = dot(q-p, toEye);
++                        float weight = saturate(1.0f-length(q-p)/1.25f);
++                        occlusion += smoothstep(0.025f,0.10f,gap) * weight;
++                    }
++                    color.rgb *= 1.0f - gConstants.shadowStrength * saturate(occlusion/float(shadowSamples)) * 0.45f;
++                }
++            }
++        }
++    }
++    if (gConstants.bloomStrength > 0 && depthMode != 0) {
++        float3 glow = 0;
++        float weights = 0;
++        // A two-dimensional Gaussian disk, with radius tied to image height rather than a cross of scanline taps.
++        float radius = max(gConstants.videoResolution.y * 0.012f, 3.0f);
++        [loop] for (int i=0; i<bloomSamples; ++i) {
++            float3 sample=BloomKernel[i*(16/bloomSamples)];
++            float weight=sample.z;
++            glow += Bright(uv + sample.xy*radius*texel)*weight;
++            weights += weight;
++        }
++        float3 sceneLinear = pow(max(color.rgb,0.0f),2.2f);
++        sceneLinear += glow/max(weights,1e-6f) * gConstants.bloomStrength * 1.6f;
++        color.rgb = pow(max(sceneLinear,0.0f),1.0f/2.2f);
++    }
++    return color;
++}
++
+ float4 PSMain(in float4 pos : SV_Position, in float2 uv : TEXCOORD0) : SV_TARGET {
++    const float2 sampleUv = (uv / gConstants.textureResolution) * gConstants.videoResolution;
+ #ifdef PIXEL_ANTIALIASING
+-    return PixelAntialiasing(uv);
++    const float4 color = PixelAntialiasing(uv);
+ #else
+-    return SampleInput((uv / gConstants.textureResolution) * gConstants.videoResolution);
++    const float4 color = SampleInput(sampleUv);
+ #endif
++    return Effects(sampleUv, color);
+ }
+\ No newline at end of file
+--- a/src/shared/rt64_render_target_copy.h
++++ b/src/shared/rt64_render_target_copy.h
+@@ -11,6 +11,7 @@
+ #endif
+     struct RenderTargetCopyCB {
+         uint usesHDR;
++        uint linearDepth;
+     };
+ #ifdef HLSL_CPU
+ };
+--- a/src/shared/rt64_video_interface.h
++++ b/src/shared/rt64_video_interface.h
+@@ -14,6 +14,13 @@
+         float2 videoResolution;
+         float2 textureResolution;
+         float gamma;
++        float bloomStrength;
++        float lightStrength;
++        float shadowStrength;
++        float time;
++        uint hasDepth;
++        float4x4 invProjection;
++        float4 depthViewport;
+     };
+ #ifdef HLSL_CPU
+ };

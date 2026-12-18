@@ -1,0 +1,2 @@
+Built-in imagegen edit: Remove only the embedded top-center Rayman 2 logo; continue the smoky sky and light rays; preserve the character, ship, explosion, dock, colors, framing and all other artwork. No added text or logos.
+Upscaled with Upscayl Lite 4x to 6696x3760, then optimized to 3348x1880 for UI memory.

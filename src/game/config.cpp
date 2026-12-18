@@ -12,6 +12,28 @@
 #include "recompui/config.h"
 #include "util/file.h"
 #include "rayman2.h"
+#include "common/rt64_hd_effects.h"
+
+static void apply_hd_options() {
+    auto& config = recompui::config::get_graphics_config();
+    RT64::HD::bloom = float(std::get<double>(config.get_option_value("hd_bloom"))) / 100.0f;
+    RT64::HD::lighting = float(std::get<double>(config.get_option_value("hd_lighting"))) / 100.0f;
+    RT64::HD::shadows = float(std::get<double>(config.get_option_value("hd_shadows"))) / 100.0f;
+    RT64::HD::capture = std::get<bool>(config.get_option_value("hd_capture"));
+    RT64::HD::capture2D = std::get<bool>(config.get_option_value("hd_capture_2d"));
+    RT64::HD::ao = float(std::get<double>(config.get_option_value("hd_ao"))) / 100.0f;
+    RT64::HD::effectQuality = std::get<uint32_t>(config.get_option_value("hd_effect_quality"));
+    RT64::HD::leaves = std::get<bool>(config.get_option_value("hd_leaves"));
+    RT64::HD::leafDensity = float(std::get<double>(config.get_option_value("hd_leaf_density"))) / 100.0f;
+    RT64::HD::water = std::get<bool>(config.get_option_value("hd_water"));
+    RT64::HD::waterStrength = float(std::get<double>(config.get_option_value("hd_water_strength"))) / 100.0f;
+    RT64::HD::framebuffers = std::get<bool>(config.get_option_value("hd_framebuffers"));
+    RT64::HD::grass = std::get<bool>(config.get_option_value("hd_grass"));
+    RT64::HD::particles = std::get<bool>(config.get_option_value("hd_particles"));
+    RT64::HD::grassDensity = float(std::get<double>(config.get_option_value("hd_grass_density"))) / 100.0f;
+    RT64::HD::particleDensity = float(std::get<double>(config.get_option_value("hd_particle_density"))) / 100.0f;
+    RT64::HD::textures = std::get<bool>(config.get_option_value("hd_textures"));
+}
 
 void r2::init_config() {
     std::filesystem::path app_dir = recompui::file::get_app_folder_path();
@@ -33,8 +55,41 @@ void r2::init_config() {
         50.0
     );
     recompui::config::create_controls_tab();
-    recompui::config::create_graphics_tab();
-    recompui::config::create_sound_tab();
+    auto& graphics = recompui::config::create_graphics_tab();
+    graphics.add_percent_number_option("hd_lighting", "Dynamic Lighting", "Surface lighting reconstructed from the matching scene depth and camera projection, with an animated directional light. Zero restores original lighting.", 30.0);
+    graphics.add_percent_number_option("hd_bloom", "Bloom", "Soft glow around bright pixels. Set to zero to disable.", 20.0);
+    graphics.add_percent_number_option("hd_shadows", "Real-time Contact Shadows", "Depth-based shadows near visible surfaces. Screen-space shadows cannot include objects outside the view. Set to zero to disable.", 35.0);
+    graphics.add_percent_number_option("hd_ao", "Ambient Occlusion", "Subtle creases and contact shading using existing depth samples. No additional full-screen pass. Zero disables AO.", 30.0);
+    const std::vector<recomp::config::ConfigOptionEnumOption> effects = {{0,"Performance","Performance"},{1,"Balanced","Balanced"},{2,"High","High"}};
+    graphics.add_enum_option("hd_effect_quality", "HD Effects Quality", "Balanced reduces bloom and shadow sampling. Performance lowers GPU cost further. High uses more samples.", effects, uint32_t(1));
+    graphics.add_bool_option("hd_leaves", "Procedural Leaves", "Add small animated leaf clusters to reviewed leafy side surfaces. Roots follow the native mesh transform.", true);
+    graphics.add_percent_number_option("hd_leaf_density", "Leaf Density", "Amount of bounded procedural leaf detail on leafy side surfaces.", 35.0);
+    graphics.add_bool_option("hd_water", "Enhanced Water", "Animated ripples, view-angle sky/canopy reflections and soft highlights on reviewed water textures. Lightweight environment approximation; no off-screen object tracing.", true);
+    graphics.add_percent_number_option("hd_water_strength", "Water Reflections", "Strength of the water's environment reflection and highlights; the original transparency is preserved.", 35.0);
+    graphics.add_bool_option("hd_framebuffers", "HD Framebuffer Images", "Use exact-image HD replacements for stable CPU-drawn 2D screens. Live game, reflection and transition framebuffers remain current at render resolution.", true);
+    graphics.add_bool_option("hd_grass", "Reactive Grass", "Generate wind-animated blades on reviewed turf textures and near-horizontal terrain. Grass bends around Rayman and springs back. Distance and geometry budgets limit cost.", true);
+    graphics.add_percent_number_option("hd_grass_density", "Grass Density", "Density of procedural grass near the camera; distant blades shrink out smoothly.", 50.0);
+    graphics.add_bool_option("hd_particles", "Forest Particles", "Subtle drifting motes above approved grassy terrain, depth-tested against the scene. Disabled in menus and non-grassy areas.", true);
+    graphics.add_percent_number_option("hd_particle_density", "Forest Particle Density", "Amount of local floating motes. Low values keep the scene clear.", 35.0);
+    graphics.add_bool_option("hd_textures", "HD Textures", "Automatically use generated Upscayl Lite 4x replacements.", true);
+    graphics.add_bool_option("hd_capture", "Asynchronous Texture Capture", "Capture texture memory through a bounded background writer. A full queue retries later instead of waiting for disk.", true);
+    graphics.add_bool_option("hd_capture_2d", "Capture Text, Logos and 2D Assets", "Include rectangle-drawn fonts, title logo tiles, menu artwork and HUD textures in automatic capture and upscaling. Palette and alpha are preserved.", true);
+    const std::vector<recomp::config::ConfigOptionEnumOption> budgets = {
+        {0, "AfterPlay", "After play"}, {1, "Background", "Background"}, {2, "Fast", "Fast"}
+    };
+    graphics.add_enum_option("hd_upscale_budget", "Upscayl GPU Budget", "Background uses small throttled batches so completed textures become visible during play. Fast finishes the queue sooner but competes more with rendering. After play saves GPU work until the game closes. Upscayl Lite is used in every mode.", budgets, uint32_t(1));
+    for (const auto* id : {"hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_strength", "hd_framebuffers"}) {
+        graphics.add_option_change_callback(id, [](auto, auto, recomp::config::OptionChangeContext context) {
+            if (context == recomp::config::OptionChangeContext::Permanent) apply_hd_options();
+        });
+    }
+    auto& sound = recompui::config::create_sound_tab();
+    const std::vector<recomp::config::ConfigOptionEnumOption> latency = {{0,"Low","Low (32 ms)"},{1,"Balanced","Balanced (50 ms)"},{2,"Stable","Stable (80 ms)"}};
+    sound.add_enum_option("audio_buffer", "Audio Buffer", "A small reserve helps absorb scheduling spikes. Stable adds latency for machines that still crackle.", latency, uint32_t(1));
+    auto applyAudio=[] { auto value=std::get<uint32_t>(recompui::config::get_sound_config().get_option_value("audio_buffer"));RT64::HD::audioBufferMs=value==0?32u:(value==2?80u:50u); };
+    sound.add_option_change_callback("audio_buffer", [applyAudio](auto,auto,recomp::config::OptionChangeContext context){if(context==recomp::config::OptionChangeContext::Permanent)applyAudio();});
     recompui::config::create_mods_tab();
     recompui::config::finalize();
+    apply_hd_options();
+    applyAudio();
 }

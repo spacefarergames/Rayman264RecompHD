@@ -4,6 +4,20 @@ This game's own changes to the submodules, applied on top of N64Recomp-browser's
 `apply.cmake` here when `CMakeLists.txt` configures and when `tools/build_n64recomp.sh` runs. A new change is a new
 file per submodule, `<submodule>-<n>-<what>.patch`, numbered after that submodule's highest, with a line here.
 
+- `RecompFrontend-1-automatic-hd-textures.patch`: when the HD launcher sets
+  `RAYMAN2_HD_ROOT`, capture RT64 textures there and reload the generated replacement
+  database every five seconds when it changes, with explicit texture mods taking priority.
+- `RecompFrontend-2-hd-load-status.patch`: report the number of replacement hashes
+  resolved by RT64 when the generated HD pack loads, to verify pack activation.
+- `RecompFrontend-3-hd-v1-settings-and-branding.patch`: branded launcher and asynchronous
+  preparation of incremental HD replacement updates.
+- `rt64-4-hd-v1-effects-and-streaming.patch`: bounded background texture capture,
+  nonblocking incremental replacement insertion, adjustable bloom, depth-based dynamic
+  relighting and screen-space contact shadows with MSAA-compatible depth snapshots,
+  camera/projection metadata passed through workload packets, reviewed-turf reactive
+  grass geometry and forest motes. Windows paths with spaces use explicit shader
+  include dependencies because DXC emits unescaped depfile paths.
+
 - `N64ModernRuntime-1-sp-done-after-display-list.patch`: ultramodern tells the game a graphics task's RSP work is
   done once RT64 has read its display list, not as the task starts. The game changes what a list reads as soon as
   the RSP is done, so with the early message a slow renderer (lavapipe, a page on a busy host) read a list being
@@ -22,3 +36,8 @@ file per submodule, `<submodule>-<n>-<what>.patch`, numbered after that submodul
   it is. Its rotation was always interpolated, so in the Woods of Light's opening shake, where every world matrix turns
   back and forth each frame, the level's mesh, its origin far from its ground, swung about that origin in the frames
   between and most of the ground left the picture.
+
+- `N64ModernRuntime-2-embedded-local-rom.patch`: accepts caller-owned immutable ROM
+  bytes after validating the registered game's hash. Stored-ROM checks and loading
+  use that image directly without extraction. The optional Windows RCDATA resource
+  is generated locally by R2_EMBED_ROM and contains no bytes in the source patch.

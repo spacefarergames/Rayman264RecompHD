@@ -289,3 +289,11 @@ text = '''
 func = "func_8002A718"
 before_vram = 0x8002A718
 text = "if (ctx->r4 == 0) return;"
+
+# Attract playback's six-byte records include the simulation timestep in milliseconds.
+# After reading a record, cooperatively wait that duration in real time as well.
+# Native frames otherwise consume those 40-60 ms records at up to 60 Hz.
+[[patches.hook]]
+func = "func_800A0034"
+before_vram = 0x800A0044
+text = "{ void r2_pace_demo(uint8_t*); r2_pace_demo(rdram); }"

@@ -222,8 +222,10 @@ target_sources(Rayman2Recompiled PRIVATE
     ${CMAKE_SOURCE_DIR}/src/main/main.cpp
     ${CMAKE_SOURCE_DIR}/src/main/crash_trace.cpp
     ${CMAKE_SOURCE_DIR}/src/main/crash_report.cpp
+    ${CMAKE_SOURCE_DIR}/src/main/hd_textures.cpp
     ${CMAKE_SOURCE_DIR}/src/main/register_overlays.cpp
     ${CMAKE_SOURCE_DIR}/src/game/camera_view.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/demo_timing.cpp
     ${CMAKE_SOURCE_DIR}/src/game/config.cpp
     ${CMAKE_SOURCE_DIR}/src/game/pak_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/game/fog_range.cpp
@@ -414,3 +416,21 @@ else()
 endif()
 
 set_property(TARGET Rayman2Recompiled PROPERTY VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+# Optional private Windows build input. Only the generated resource in the build
+# directory contains ROM bytes; source patches contain no game data.
+set(R2_EMBED_ROM "" CACHE FILEPATH "Local supported big-endian ROM to embed in the Windows executable")
+if(R2_EMBED_ROM)
+    if(NOT WIN32)
+        message(FATAL_ERROR "R2_EMBED_ROM currently requires Windows")
+    endif()
+    if(NOT EXISTS "${R2_EMBED_ROM}")
+        message(FATAL_ERROR "R2_EMBED_ROM does not exist")
+    endif()
+    file(TO_CMAKE_PATH "${R2_EMBED_ROM}" R2_EMBED_ROM_RESOURCE_PATH)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/embedded-rom.rc"
+        CONTENT "RAYMAN2_ROM RCDATA \"${R2_EMBED_ROM_RESOURCE_PATH}\"\n")
+    target_sources(Rayman2Recompiled PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/embedded-rom.rc")
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/embedded-rom.rc" PROPERTIES OBJECT_DEPENDS "${R2_EMBED_ROM}")
+    target_compile_definitions(Rayman2Recompiled PRIVATE R2_EMBEDDED_ROM=1)
+endif()

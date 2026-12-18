@@ -31,6 +31,7 @@ __pycache__/
 !/recomplauncher.json
 !/.recomp.json
 /mods/
+/hd/
 /*.log
 /*.bak
 build-*.log

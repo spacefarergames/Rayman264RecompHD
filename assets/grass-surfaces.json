@@ -1,0 +1,22 @@
+{
+  "description": "Reviewed turf textures from the user-provided pack. Runtime whitelist in rt64_hd_grass.h; only walkable world-space terrain is eligible.",
+  "surfaces": [
+    {
+      "hash": "76659a4c79f8c12e",
+      "description": "Fine stippled moss/turf ground"
+    },
+    {
+      "hash": "35f2b121cb73509e",
+      "description": "Woods of Light grass with painted flower patches"
+    }
+  ],
+  "excluded": [
+    "green rock walls",
+    "tree bark",
+    "water",
+    "alpha foliage",
+    "sky",
+    "characters and props"
+  ],
+  "placement": "Source-mesh lattice with deterministic jitter and barycentric triangle clipping. Roots reuse the source terrain matrix and its interpolation. Blades grow in a stable terrain tangent frame. Geometry is depth-tested and placed before HUD/transition rectangles."
+}

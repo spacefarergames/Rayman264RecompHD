@@ -1,0 +1,197 @@
+"""Run with: python -m unittest discover -s tools -p test_hd_textures.py"""
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+import zlib
+
+from hd_textures import Worker, decode_tmem, decode_framebuffer, write_png, read_png_rgba, preserve_alpha
+
+
+def png(width, height):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\0" + b"\xff" * width * 4) * height)) + chunk(b"IEND", b""))
+
+
+class DecoderTests(unittest.TestCase):
+    def info(self, fmt, size, width=2, height=1, tlut="None"):
+        return {"width": width, "height": height, "tlut": tlut,
+                "tile": {"fmt": fmt, "siz": size, "line": 1, "tmem": 0, "palette": 0}}
+
+    def test_intensity_alpha_and_odd_row_swizzle(self):
+        data = bytearray(4096)
+        data[0], data[12] = 0xF0, 0x8F
+        width, height, pixels = decode_tmem(data, self.info(4, 0, height=2))
+        self.assertEqual((width, height), (2, 2))
+        self.assertEqual(pixels, bytes([255] * 4 + [0] * 4 + [136] * 4 + [255] * 4))
+
+    def test_ci4_rgba16_palette(self):
+        data = bytearray(4096)
+        data[0] = 0x12
+        data[2056:2058] = b"\xf8\x01"
+        data[2064:2066] = b"\x07\xc1"
+        self.assertEqual(decode_tmem(data, self.info(2, 0, tlut="RGBA16"))[2],
+                         bytes([255, 0, 0, 255, 0, 255, 0, 255]))
+
+    def test_rgba32_split_tmem(self):
+        data = bytearray(4096)
+        data[0:2], data[2048:2050] = b"\x01\x02", b"\x03\x04"
+        self.assertEqual(decode_tmem(data, self.info(0, 3, width=1))[2], b"\x01\x02\x03\x04")
+
+    def test_incomplete_memory_rejected(self):
+        with self.assertRaises(ValueError):
+            decode_tmem(bytes(10), self.info(4, 0))
+
+
+class CPUFramebufferTests(unittest.TestCase):
+    def test_rgba16_word_swapping_and_opaque_vi_alpha(self):
+        info = {"width": 2, "height": 1, "size": 2}
+        self.assertEqual(decode_framebuffer(bytes([0xC0, 0x07, 0x01, 0xF8]), info)[2], bytes([255, 0, 0, 255, 0, 255, 0, 255]))
+
+    def test_rgba32_word_swapping(self):
+        self.assertEqual(decode_framebuffer(bytes([4, 3, 2, 1]), {"width": 1, "height": 1, "size": 3})[2], bytes([1, 2, 3, 255]))
+
+    def test_incomplete_screen_rejected(self):
+        with self.assertRaises(ValueError):
+            decode_framebuffer(bytes(2), {"width": 320, "height": 240, "size": 2})
+
+
+class AlphaTests(unittest.TestCase):
+    def test_source_coverage_replaces_ai_alpha(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, output = Path(folder)/"source.png", Path(folder)/"out.png"
+            write_png(source, 3, 1, bytes([10,20,30,0, 10,20,30,128, 10,20,30,255]))
+            write_png(output, 12, 4, bytes([50,60,70,17])*48)
+            preserve_alpha(source, output)
+            _, _, rgba = read_png_rgba(output)
+            self.assertEqual(list(rgba[3::4]), ([0]*4+[128]*4+[255]*4)*4)
+            self.assertEqual(rgba[:3], bytes([50,60,70]))
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "hd"
+        self.root.mkdir()
+        self.binary = self.root / "upscayl.exe"
+        self.binary.write_bytes(b"test-backend")
+        for ext in ("bin", "param"):
+            (self.root / f"test.{ext}").write_bytes(b"test-model")
+        self.worker = Worker(self.root, self.binary, self.root, "test")
+        self.source = self.worker.dump / "0123456789abcdef.v5.png"
+        self.source.write_bytes(png(2, 3))
+
+    def upscale(self, command, **kwargs):
+        output = Path(command[command.index("-o") + 1])
+        for source in Path(command[command.index("-i") + 1]).glob("*.png"):
+            (output / source.name).write_bytes(png(8, 12))
+        return type("Result", (), {"returncode": 0})()
+
+    def test_legacy_output_is_repaired_without_gpu(self):
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale):
+            self.worker.scan(force=True)
+        key = "0123456789abcdef"
+        original_path = self.worker.state[key]["path"]
+        del self.worker.state[key]["alphaPolicy"]
+        legacy_path = original_path.replace(".alpha1", "")
+        (self.worker.pack/original_path).rename(self.worker.pack/legacy_path)
+        self.worker.state[key]["path"] = legacy_path
+        with patch("hd_textures.subprocess.run") as gpu:
+            self.worker.scan(force=True)
+            gpu.assert_not_called()
+        self.assertEqual(self.worker.state[key]["alphaPolicy"], 1)
+        self.assertNotEqual(self.worker.state[key]["path"], legacy_path)
+
+    def test_incremental_and_archive(self):
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale) as gpu:
+            self.assertTrue(self.worker.scan(force=True))
+            self.assertFalse(self.worker.scan(force=True))
+            self.assertEqual(gpu.call_count, 1)
+        self.worker.bundle()
+        with zipfile.ZipFile(self.root / "Rayman2-HD.rtz") as archive:
+            db = json.loads(archive.read("rt64.json"))
+            self.assertEqual(db["configuration"]["hashVersion"], 5)
+            self.assertEqual(db["textures"][0]["hashes"]["rt64"], "0123456789abcdef")
+            self.assertIn(db["textures"][0]["path"], archive.namelist())
+
+    def test_failure_keeps_previous_pack(self):
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale):
+            self.worker.scan(force=True)
+        before = (self.worker.pack / "rt64.json").read_bytes()
+        self.source.write_bytes(png(3, 3))
+        with patch("hd_textures.subprocess.run", return_value=type("Result", (), {"returncode": 1})()):
+            self.assertFalse(self.worker.scan(force=True))
+        self.assertEqual(before, (self.worker.pack / "rt64.json").read_bytes())
+
+    def test_incomplete_and_unsupported_dump_skipped(self):
+        self.source.write_bytes(png(2, 3)[:-5])
+        (self.worker.dump / "fedcba9876543210.v4.png").write_bytes(png(2, 3))
+        with patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True))
+            gpu.assert_not_called()
+
+    def test_changed_model_reprocessed(self):
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale):
+            self.worker.scan(force=True)
+        (self.root / "test.bin").write_bytes(b"new model")
+        updated = Worker(self.root, self.binary, self.root, "test")
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale) as gpu:
+            self.assertTrue(updated.scan(force=True))
+            gpu.assert_called_once()
+
+    def test_after_play_does_not_start_gpu_while_game_runs(self):
+        (self.root.parent / "graphics.json").write_text(json.dumps({"hd_upscale_budget": "AfterPlay"}))
+        self.worker.playing = True
+        with patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan())
+            gpu.assert_not_called()
+
+    def test_background_uses_small_batches(self):
+        self.worker.playing = True
+        for key in ("1111111111111111", "2222222222222222"):
+            (self.worker.dump / (key + ".v5.png")).write_bytes(png(2, 3))
+        with patch.object(self.worker, "budget", return_value=1), patch("hd_textures.time.sleep"), patch("hd_textures.subprocess.run", side_effect=self.upscale) as gpu:
+            self.assertTrue(self.worker.scan(force=True))
+            self.assertEqual(gpu.call_count, 3)
+        self.assertEqual(len(self.worker.state), 3)
+
+    def test_background_is_default(self):
+        self.assertEqual(self.worker.budget(), 1)
+
+    def test_cpu_screen_enters_the_upscale_and_pack_pipeline(self):
+        self.source.unlink()
+        base = "1111111111111111.v5"
+        (self.worker.dump / (base + ".frame.rdram")).write_bytes(bytes(12))
+        (self.worker.dump / (base + ".frame.json")).write_text(json.dumps({"width": 2, "height": 3, "size": 2}))
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale):
+            self.assertTrue(self.worker.scan(force=True))
+        self.assertTrue((self.worker.dump / (base + ".png")).is_file())
+        self.assertIn("1111111111111111", self.worker.state)
+
+    def test_budget_setting_names_and_values(self):
+        settings = self.root.parent / "graphics.json"
+        for value, expected in [("AfterPlay", 0), ("Background", 1), ("Fast", 2), (1, 1)]:
+            settings.write_text(json.dumps({"hd_upscale_budget": value}))
+            self.assertEqual(self.worker.budget(), expected)
+
+    def test_quick_restart_pauses_previous_sessions_gpu_queue(self):
+        (self.root.parent / "graphics.json").write_text(json.dumps({"hd_upscale_budget": "AfterPlay"}))
+        marker = self.root / f"session-{os.getpid()}.pid"
+        marker.write_text(str(os.getpid()))
+        with patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True))
+            gpu.assert_not_called()
+        marker.unlink()
+        with patch("hd_textures.subprocess.run", side_effect=self.upscale):
+            self.assertTrue(self.worker.scan(force=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
