@@ -101,7 +101,7 @@
          ++probes;const auto v=vertices[i];
          for(int k=0;k<2;++k)if(std::abs(d.tcFloats[v*2+k]-p.reference[i][3+k])>0.015f)return false;
      }
-@@ -109,7 +115,74 @@
+@@ -109,7 +115,81 @@
      return t*t*(3-2*t);
  }
  
@@ -144,6 +144,13 @@
 +            color[3]+=v.weights[j]*d.normColBytes[index*4+3];
 +            for(int k=0;k<2;++k)uv[k]+=v.weights[j]*d.tcFloats[index*2+k];
 +        }
++        if(section.nativeSide!=0) {
++            // The N64 patch includes an outer skin strip that wraps around the
++            // side of the protruding HD globe. Inset that edge, preserving the
++            // vertical chart and the original horizontal blink seam.
++            const float width=float(d.callTiles[source.tileIndex].sampleWidth);
++            uv[0]=width*0.1875f+uv[0]*0.8125f;
++        }
 +        d.posFloats.insert(d.posFloats.end(),position.begin(),position.end());d.velFloats.insert(d.velFloats.end(),{0,0,0});
 +        d.tcFloats.insert(d.tcFloats.end(),uv.begin(),uv.end());d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
 +        float length=lit?std::sqrt(color[0]*color[0]+color[1]*color[1]+color[2]*color[2]):1;
@@ -176,7 +183,7 @@
      // Loading occurs during the first (menu) workload. Missing or invalid assets
      // leave every native draw intact. No game memory, animation clock or AI changes.
      auto& asset=raymanAsset();
-@@ -117,7 +190,11 @@
+@@ -117,7 +197,11 @@
      static std::unordered_map<TextureCache*,std::array<uint64_t,32>> queued;
      auto& requested=queued[&cache];
      std::array<bool,32> ready{};
@@ -188,7 +195,7 @@
          const uint64_t hash=0x5241594844000000ULL+i;
          uint32_t index=0;ready[i]=cache.useTexture(hash,workload.submissionFrame,index);
          if(!ready[i]&&(!requested[i]||workload.submissionFrame>requested[i]+120)) {
-@@ -133,7 +210,7 @@
+@@ -133,7 +217,7 @@
      bool haveBody=false;
      for(const auto& group:worldVertices)for(const auto& p:asset.profiles)if(actorProfileMatches(p,group.second,d)) {
          bool texturesReady=true;
@@ -197,7 +204,7 @@
          if(texturesReady){matched[group.first]=&p;if(p.name=="body")haveBody=true;}
          break;
      }
-@@ -161,6 +238,9 @@
+@@ -161,6 +245,9 @@
              }
          }
      }while(pruned);
@@ -207,7 +214,7 @@
      uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),parts=0;
      for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
          auto& pair=workload.fbPairs[fi];
-@@ -169,11 +249,34 @@
+@@ -169,11 +256,34 @@
          for(uint32_t pi=0;pi<pair.projectionCount;++pi) {
              auto& projection=pair.projections[pi];
              const auto nativeCalls=projection.gameCallCount;
@@ -242,7 +249,7 @@
                  for(uint32_t tr=0;tr<source.triangleCount;++tr) {
                      const uint32_t offset=first+tr*3;
                      if(offset+2>=d.faceIndices.size())continue;
-@@ -185,6 +288,7 @@
+@@ -185,6 +295,7 @@
                          const auto& p=*match->second;const auto& native=worldVertices[world];
                          const uint32_t anchor=native[0];const uint16_t transform=d.viewProjIndices[anchor];
                          for(const auto& section:p.sections) {
@@ -250,7 +257,7 @@
                              float opacity=section.color[3];
                              const bool lid=p.name=="head"&&(section.sourceMesh==9||section.sourceMesh==10||section.sourceMesh==13||section.sourceMesh==14);
                              if(lid)opacity=nativeEyelidClosure(p,native,d,section.sourceMesh==9||section.sourceMesh==10);
-@@ -193,6 +297,7 @@
+@@ -193,6 +304,7 @@
                              // would cover the eyes even in the neutral pose.
                              if(opacity<=0.001f)continue;
                              const uint32_t start=d.vertexCount();
@@ -258,7 +265,7 @@
                              for(const auto& v:section.vertices) {
                                  std::array<float,3> position=v.position;
                                  for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k]);
-@@ -200,7 +305,6 @@
+@@ -200,7 +312,6 @@
                                  float width=1,height=1;
                                  if(section.texture>=0){width=float(asset.images[section.texture].width);height=float(asset.images[section.texture].height);}
                                  d.tcFloats.insert(d.tcFloats.end(),{v.uv[0]*width,v.uv[1]*height});d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
@@ -266,7 +273,7 @@
                                  if(nativeLighting) {
                                      // Rayman's native light directions are prepared for
                                      // each quantized part. Transport its animated cage
-@@ -245,7 +349,7 @@
+@@ -245,7 +356,7 @@
                                  desc.tileIndex=uint32_t(d.callTiles.size());desc.tileCount=1;desc.textureOn=1;
                                  d.callTiles.push_back(tile);
                                  interop::RDPTile rdp{};rdp.fmt=G_IM_FMT_RGBA;rdp.siz=G_IM_SIZ_32b;rdp.shifts=rdp.shiftt=1;
@@ -275,7 +282,7 @@
                                  d.rdpTiles.push_back(rdp);d.gpuTiles.emplace_back();
                              }else{desc.tileCount=0;desc.textureOn=0;desc.colorCombiner.L=0x00ffffff;desc.colorCombiner.H=0xfffe793c;}
                              call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
-@@ -259,6 +363,21 @@
+@@ -259,6 +370,21 @@
                      // submission is hidden, after a replacement has been emitted.
                      projection.gameCalls[ci].callDesc.hdHiddenNative=true;
                  }
@@ -297,7 +304,7 @@
              }
          }
      }
-@@ -288,7 +407,8 @@
+@@ -288,7 +414,8 @@
          auto& p=workload.fbPairs[fi].projections[pi];for(uint32_t ci=0;ci<p.gameCallCount;++ci)p.gameCalls[ci].callDesc.callIndex=index++;
      }
      workload.gameCallCount=index;

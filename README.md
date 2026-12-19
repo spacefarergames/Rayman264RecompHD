@@ -47,13 +47,18 @@ New in 1.0.3: HD Rayman, enabled by default, with the bundled pack and reviewed 
 ![HD Rayman, reactive grass and water](docs/screenshots/woods-hd-rayman.jpg)
 ![HD Rayman in Fairy Glade](docs/screenshots/fairy-glade-hd-rayman.jpg)
 
+Native facial animation fitted to the HD eyes and mouth, including upper eyelids and blinks:
+
+![HD facial expression](docs/screenshots/hd-rayman-face.jpg)
+![HD Rayman blink](docs/screenshots/hd-rayman-blink.jpg)
+
 Soft planar shadows, with grass hidden here to show their ground silhouette:
 
 ![HD Rayman and soft planar shadows](docs/screenshots/soft-planar-shadows.jpg)
 
 ## Settings
 
-Defaults: **60 FPS**, **Balanced effects**, **2Ãƒâ€” MSAA**, **Background** upscaling and **Auto GPU Compatibility**. Graphics controls lighting, bloom, AO, shadows, water, grass, leaves, particles, capture and GPU budget. Sound offers Low, Balanced and Stable buffering.
+Defaults: **60 FPS**, **Balanced effects**, **2x MSAA**, **Background** upscaling and **Auto GPU Compatibility**. Graphics controls lighting, bloom, AO, shadows, water, grass, leaves, particles, capture and GPU budget. Sound defaults to Stable buffering; Low and Balanced are also available.
 
 - **Background:** small jobs with cooldowns; yields after missed frame deadlines or audio underruns. Completed textures appear during play. Large UI jobs wait for menus or after play. Default.
 - **Fast:** more throughput and GPU contention.

@@ -22,3 +22,5 @@ The Windows payload also includes the unmodified x64 Microsoft C++ app-local rel
 Additional native face run: both hair pieces render yellow; original eye material/UV transitions are observed during Woods/Fairy Glade actions. Eye/mouth deformation scales to the HD feature bounds while preserving common translation. Ten model checks include wrapped hair colors and facial scale/translation. A subsequent WASAPI run without frame dumps reduced sampled HD-model CPU cost from roughly 24–28 ms to 0.8–1.8 ms after removing a per-vertex environment lookup. This is telemetry, not a listening test.
 
 The 65-second scripted WASAPI test completed with no logged audio-underrun recovery. Sampled HD actor cost was 0.758–1.856 ms. Sampling does not guarantee a stutter-free full playthrough.
+
+The HD eye mapping insets the native texture’s outer skin border so it does not wrap around the eye globe as a side lid. The original vertical UV orientation, horizontal blink seam and animated material changes are retained. Native close-up captures verify open and closed eyes; no UV rotation is applied.
