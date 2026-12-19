@@ -7,6 +7,9 @@
     "program": [
       "Rayman2Recompiled.exe",
       "Rayman2Recompiled"
+    ],
+    "args": [
+      "--game={input:game}"
     ]
   },
   "config": [
@@ -15,49 +18,35 @@
       "format": "json",
       "file": [
         {
-          "path": "{install}/general.json",
-          "if": "{install}/portable.txt"
-        },
-        {
-          "path": "{config}/Rayman2Recompiled/general.json",
-          "if": "{install}/Rayman2Recompiled"
-        },
-        {
-          "path": "{local}/Rayman2Recompiled/general.json"
+          "path": "{data}/general.json"
         }
-      ]
+      ],
+      "new": {
+        "background_input_mode": "\"Off\""
+      }
     },
     {
       "id": "graphics",
       "format": "json",
       "file": [
         {
-          "path": "{install}/graphics.json",
-          "if": "{install}/portable.txt"
-        },
-        {
-          "path": "{config}/Rayman2Recompiled/graphics.json",
-          "if": "{install}/Rayman2Recompiled"
-        },
-        {
-          "path": "{local}/Rayman2Recompiled/graphics.json"
+          "path": "{data}/graphics.json"
         }
-      ]
+      ],
+      "new": {
+        "rr_option": "\"Manual\"",
+        "rr_manual_value": "60",
+        "hd_rayman_model": "true",
+        "hd_compatibility": "\"Auto\"",
+        "hd_upscale_budget": "\"Background\""
+      }
     },
     {
       "id": "sound",
       "format": "json",
       "file": [
         {
-          "path": "{install}/sound.json",
-          "if": "{install}/portable.txt"
-        },
-        {
-          "path": "{config}/Rayman2Recompiled/sound.json",
-          "if": "{install}/Rayman2Recompiled"
-        },
-        {
-          "path": "{local}/Rayman2Recompiled/sound.json"
+          "path": "{data}/sound.json"
         }
       ]
     }
@@ -118,7 +107,7 @@
         }
       ],
       "defaults": {
-        "background_input_mode": "\"On\""
+        "background_input_mode": "\"Off\""
       }
     },
     {
@@ -256,7 +245,7 @@
         }
       ],
       "defaults": {
-        "rr_option": "\"Display\""
+        "rr_option": "\"Manual\""
       }
     },
     {
@@ -355,19 +344,462 @@
       "defaults": {
         "main_volume": "100"
       }
+    },
+    {
+      "id": "hd_rayman_model",
+      "label": "HD Rayman",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_rayman_model": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_rayman_model": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_rayman_model": "true"
+      }
+    },
+    {
+      "id": "hd_planar_shadows",
+      "label": "Soft Planar Shadows",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_planar_shadows": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_planar_shadows": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_planar_shadows": "true"
+      }
+    },
+    {
+      "id": "hd_planar_world",
+      "label": "Object and Geometry Shadows",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_planar_world": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_planar_world": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_planar_world": "true"
+      }
+    },
+    {
+      "id": "hd_grass",
+      "label": "Reactive Grass",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_grass": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_grass": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_grass": "true"
+      }
+    },
+    {
+      "id": "hd_leaves",
+      "label": "Procedural Leaves",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_leaves": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_leaves": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_leaves": "true"
+      }
+    },
+    {
+      "id": "hd_particles",
+      "label": "Forest Particles",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_particles": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_particles": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_particles": "true"
+      }
+    },
+    {
+      "id": "hd_water",
+      "label": "Enhanced Water",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_water": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_water": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_water": "true"
+      }
+    },
+    {
+      "id": "hd_textures",
+      "label": "HD Textures",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_textures": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_textures": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_textures": "true"
+      }
+    },
+    {
+      "id": "hd_compatibility",
+      "label": "GPU Compatibility",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "Auto",
+          "set": {
+            "hd_compatibility": "\"Auto\""
+          }
+        },
+        {
+          "label": "Compatibility",
+          "set": {
+            "hd_compatibility": "\"Compatibility\""
+          }
+        },
+        {
+          "label": "Full",
+          "set": {
+            "hd_compatibility": "\"Full\""
+          }
+        }
+      ],
+      "defaults": {
+        "hd_compatibility": "\"Auto\""
+      }
+    },
+    {
+      "id": "hd_effect_quality",
+      "label": "Effects Quality",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "Performance",
+          "set": {
+            "hd_effect_quality": "\"Performance\""
+          }
+        },
+        {
+          "label": "Balanced",
+          "set": {
+            "hd_effect_quality": "\"Balanced\""
+          }
+        },
+        {
+          "label": "High",
+          "set": {
+            "hd_effect_quality": "\"High\""
+          }
+        }
+      ],
+      "defaults": {
+        "hd_effect_quality": "\"Balanced\""
+      }
+    },
+    {
+      "id": "hd_upscale_budget",
+      "label": "Upscayl GPU Budget",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "Background",
+          "set": {
+            "hd_upscale_budget": "\"Background\""
+          }
+        },
+        {
+          "label": "AfterPlay",
+          "set": {
+            "hd_upscale_budget": "\"AfterPlay\""
+          }
+        },
+        {
+          "label": "Fast",
+          "set": {
+            "hd_upscale_budget": "\"Fast\""
+          }
+        }
+      ],
+      "defaults": {
+        "hd_upscale_budget": "\"Background\""
+      }
+    },
+    {
+      "id": "hd_planar_strength",
+      "label": "Planar Shadow Strength",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_planar_strength",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_planar_strength": "35"
+      }
+    },
+    {
+      "id": "hd_planar_softness",
+      "label": "Planar Shadow Softness",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_planar_softness",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_planar_softness": "60"
+      }
+    },
+    {
+      "id": "hd_grass_density",
+      "label": "Grass Density",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_grass_density",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_grass_density": "50"
+      }
+    },
+    {
+      "id": "hd_leaf_density",
+      "label": "Leaf Density",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_leaf_density",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_leaf_density": "35"
+      }
+    },
+    {
+      "id": "hd_bloom",
+      "label": "Bloom",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_bloom",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_bloom": "20"
+      }
+    },
+    {
+      "id": "hd_lighting",
+      "label": "Dynamic Lighting",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_lighting",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_lighting": "30"
+      }
+    },
+    {
+      "id": "hd_ao",
+      "label": "Ambient Occlusion",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_ao",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_ao": "30"
+      }
     }
   ],
   "saves": [
-    "{install}/saves",
-    "{config}/Rayman2Recompiled/saves",
-    "{local}/Rayman2Recompiled/saves"
+    "{data}/saves"
   ],
   "system": {
     "windows": {
       "version": "10"
-    },
-    "linux": {
-      "glibc": "2.35"
     }
+  },
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your Rayman 2 USA revision 1.0 ROM (.z64, .n64, .v64, or ZIP)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "z64",
+            "n64",
+            "v64",
+            "zip"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "NY2E"
+        ]
+      }
+    }
+  ],
+  "folders": {
+    "mods": [
+      {
+        "path": "{data}/mods"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      },
+      {
+        "path": "{data}/cache/hd"
+      },
+      {
+        "path": "{data}/cache/rt64"
+      }
+    ],
+    "hdcache": [
+      {
+        "path": "{data}/cache/hd"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "open": "mods"
+    },
+    {
+      "id": "hdcache",
+      "label": "Open HD Cache",
+      "open": "hdcache"
+    }
+  ],
+  "exit_codes": {
+    "2": "The selected copy could not be imported. Choose the supported Rayman 2 USA revision 1.0 ROM."
+  },
+  "looks": {
+    "graphics_key": "api_option",
+    "in": "graphics"
   }
 }
