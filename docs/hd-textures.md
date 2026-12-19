@@ -1,7 +1,7 @@
-# Rayman 2: HD Recomp 1.0 (Windows)
+# Rayman 2: HD Recomp 1.0.3 (Windows)
 
 Spacefarer Retro Remasters. The launcher includes the Rayman 2 logo, HD RECOMP tagline
-and version 1.0.0. Logo attribution is in `assets/branding-attribution.txt`.
+and the application version. Logo attribution is in `assets/branding-attribution.txt`.
 
 The Graphics tab includes Dynamic Lighting, Bloom, Real-time Contact Shadows, HD
 Textures, Asynchronous Texture Capture, Capture Text/Logos/2D Assets, and Upscayl GPU Budget.
@@ -16,7 +16,7 @@ Run `powershell -ExecutionPolicy Bypass -File tools/make_hd_bundle.ps1 -GameDire
 to bundle the game, the installed Upscayl command-line backend and Upscayl Lite 4x model.
 Omit GameDirectory to stage the HD tools before the game is built.
 
-The public release uses normal ROM import and includes no ROM or generated texture cache.
+The public release uses normal ROM import, includes no ROM, and bundles 1,163 supplied HD replacements. The worker preserves prebuilt entries instead of wiping or recomputing the pack on first launch.
 Optional private source builds may embed a validated local image through R2_EMBED_ROM;
 such executables must remain private. Generated resources are ignored by Git.
 
@@ -157,3 +157,33 @@ reactivate it. Normal text/HUD/logo texture replacement remains enabled.
 
 Development input scripts support `seconds hdset lightingPercent vegetationFlag`
 for unattended rendering comparisons. This changes runtime values only.
+
+
+## 1.0.3 pack, foliage and model
+
+The bundled pack is available immediately in `hd/pack`; the worker seeds its state from that manifest and
+marks existing entries as prebuilt. Mutable worker state is not shipped. Newly seen textures still use the bounded
+asynchronous capture/worker path. Alpha policy 2 reconstructs fractional native
+intensity/IA fades with pixel-centered bilinear interpolation and keeps binary
+cutout masks exact. The supplied pack includes 313 upgraded soft-alpha images.
+
+`assets/hd-vegetation.json` records 25 reviewed material profiles with sampled HD
+RGBA palettes. UV sampling excludes cutout holes, brown branches and stone. Ferns
+and folded broad leaves use different shapes; grass has wider arching ribbons,
+varied sizes and fixed terrain roots. Compatibility mode reduces distant detail.
+
+Graphics > HD Rayman Model controls the attributed promo-art replacement. Its
+part transforms and deformation cages come from the original rendered actor, so
+movement, attacks, collision and animation clocks stay native. Stable vertex
+loads avoid material-cache reorder deformation. Unrecognized mesh variants retain
+the original rendering. Source-model hidden surfaces respect material alpha.
+
+GPU Compatibility defaults to Auto. The reduced shader path keeps lighting,
+bloom, AO and contact shadows using fixed small sample counts and an ordinary
+32-bit framebuffer on integrated/shared-memory or low-memory hardware. Shader
+creation failure also selects that path. This does not add support for GPUs that
+cannot run RT64 itself, nor a CPU inference backend for Upscayl.
+
+HD Rayman defaults to enabled. Soft Planar Shadows projects bounded compact native meshes along a stable key-light direction onto visible ground triangles. Projected hulls are clipped at real triangle boundaries; an outer coverage ring feathers their edges. Receiver-local coordinates keep decals attached as the camera moves. Object and Geometry Shadows includes nearby compact opaque meshes, not an entire global shadow map. Budgets and distance fades limit work. Unrecognized native shadow decals stay as a fallback.
+
+Under RecompLauncher, `RECOMPLAUNCHER_DATA` takes priority over portable mode. Saves/settings/logs use that directory; new texture jobs use its `cache/hd`, and the installed `hd/pack` remains a read-only baseline below generated replacements and explicit mods. The worker skips AI jobs already covered by that baseline. Standalone uses its existing HD cache location.

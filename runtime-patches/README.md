@@ -41,3 +41,16 @@ file per submodule, `<submodule>-<n>-<what>.patch`, numbered after that submodul
   bytes after validating the registered game's hash. Stored-ROM checks and loading
   use that image directly without extraction. The optional Windows RCDATA resource
   is generated locally by R2_EMBED_ROM and contains no bytes in the source patch.
+
+- `rt64-5-vegetation-effects-compatibility.patch`: reviewed HD material palettes,
+  curved grass, folded broad leaves, ferns, and a reduced post-processing pipeline
+  selected automatically for integrated/shared-memory and low-memory devices.
+- `rt64-6-hd-rayman-actor.patch`: optional promo-art actor replacement driven by
+  native render transforms/deformation cages; asynchronous PNG uploads, ordered
+  texture ranges and safe original-part fallback.
+
+`rt64-7-soft-planar-shadows.patch` adds bounded ground-clipped raster silhouettes with feathered coverage, settings and conservative native decal suppression. No ray tracing.
+
+`RecompFrontend-4-recomplauncher-data.patch` honors the shared data root and loads the shipped texture pack read-only beneath generated replacements. `N64ModernRuntime-3-zipped-rom-import.patch` adds bounded single-ROM ZIP import through the existing byte-order normalization and validation.
+
+`N64ModernRuntime-4-missing-config-defaults.patch` supplies option defaults before invoking custom parsers for missing native JSON keys, allowing launcher-created partial settings.

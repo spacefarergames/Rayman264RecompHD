@@ -1,30 +1,34 @@
 <p align="center"><img src="assets/rayman2-logo.png" width="420" alt="Rayman 2"></p>
-<h1 align="center">HD RECOMP · 1.0</h1>
+<h1 align="center">HD RECOMP Ã‚· 1.0</h1>
+<p align="center"><a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a></p>
 <p align="center"><b>SPACEFARER RETRO REMASTERS</b><br>A native PC adventure with automatic HD textures and living environments.</p>
 <p align="center"><a href="https://github.com/spacefarergames/Rayman264RecompHD/releases/latest"><img alt="Download Windows" src="https://img.shields.io/badge/DOWNLOAD-Windows_x64-f2b535?style=for-the-badge"></a></p>
 
 ![HD menu artwork](assets/menu-background.png)
 
-An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters © Ubisoft. Independent of Ubisoft and the upstream projects.
+An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters Ã‚© Ubisoft. Independent of Ubisoft and the upstream projects.
 
 ## Download and play
 
-1. Get **Rayman264RecompHD-1.0.2-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
+1. Get **Rayman264RecompHD-1.0.3-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
 2. Extract the entire folder into a writable location. Run **Rayman2Recompiled.exe**.
 3. Select your own **Rayman 2: The Great Escape (USA)** ROM, then play.
 
-No ROM or generated game texture cache is included. Supported image: big-endian `.z64`, 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
+The Windows ZIP includes **1,163 ready-to-use HD texture replacements**, enabled on first launch. No ROM is included. Supported USA revision 1.0: `.z64`, `.n64` or `.v64` (any byte order), or a ZIP with one ROM. The normalized image is 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
 
-Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. First visits show original textures while the cache fills; later visits reuse completed textures. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
+Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. Bundled replacements are available immediately. Newly encountered textures use their originals while the background cache fills, then switch during play. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
 
 ## Features
 
 | Feature | Behavior |
 |---|---|
-| HD textures | Bounded capture queue, Lite worker, incremental replacements, original alpha masks |
+| HD textures | Bundled pack, bounded capture queue, Lite worker and incremental replacements |
+| Translucent effects | Native soft alpha for captured lums, punch effects, flames and other intensity sprites; exact binary cutouts |
+| HD Rayman (on by default) | Promo-art mesh follows native part transforms and vertex deformation; Graphics toggle restores the original |
 | 2D assets | Text, HUD, logos and stable CPU-rendered boot screens |
 | Grass | Texture colors, randomized curved blades, gentle wind, reactive bending and anchored roots |
-| Foliage | Leaves on reviewed leafy surfaces; slow forest motes, including Fairy Glade |
+| Foliage | 25 reviewed turf, broadleaf and fern profiles sampled from the supplied HD pack; slow forest motes |
+| Planar shadows | Soft projected character silhouettes and nearby compact objects/geometry, clipped to ground triangles without ray tracing |
 | Lighting | Stable camera-relative lighting, player-following fill, bloom, contact shadows and AO |
 | Water | Ripples, glints and view-dependent sky/canopy environment reflections |
 | Presentation | HD artwork, animated launcher, blurred panels and 1.0 branding |
@@ -32,24 +36,40 @@ Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upsca
 
 ## Screenshots
 
-Native Windows renderer exports. Texture coverage increases as you play.
+Native Windows renderer exports. The bundled pack covers captured textures; new areas can extend it during play.
 
 ![Reactive grass and water](docs/screenshots/woods.jpg)
 ![Fairy Glade foliage and atmosphere](docs/screenshots/fairy-glade.jpg)
 
+New in 1.0.3: HD Rayman, enabled by default, with the bundled pack and reviewed vegetation.
+
+![HD Rayman in the Woods introduction](docs/screenshots/hd-rayman.jpg)
+![HD Rayman, reactive grass and water](docs/screenshots/woods-hd-rayman.jpg)
+![HD Rayman in Fairy Glade](docs/screenshots/fairy-glade-hd-rayman.jpg)
+
+Soft planar shadows, with grass hidden here to show their ground silhouette:
+
+![HD Rayman and soft planar shadows](docs/screenshots/soft-planar-shadows.jpg)
+
 ## Settings
 
-Defaults: **60 FPS**, **Balanced effects**, **2× MSAA**, **Background** upscaling. Graphics controls lighting, bloom, AO, shadows, water, grass, leaves, particles, capture and GPU budget. Sound offers Low, Balanced and Stable buffering.
+Defaults: **60 FPS**, **Balanced effects**, **2Ãƒâ€” MSAA**, **Background** upscaling and **Auto GPU Compatibility**. Graphics controls lighting, bloom, AO, shadows, water, grass, leaves, particles, capture and GPU budget. Sound offers Low, Balanced and Stable buffering.
 
 - **Background:** small jobs with cooldowns; yields after missed frame deadlines or audio underruns. Completed textures appear during play. Large UI jobs wait for menus or after play. Default.
 - **Fast:** more throughput and GPU contention.
 - **After Play:** defer AI GPU work until the game closes.
 
+Auto GPU Compatibility chooses a simpler 32-bit path on integrated/shared-memory or low-memory GPUs. Compatibility retains lighting, bloom, AO and contact shadows with fewer samples; Full uses the selected effects quality. Enhanced shader creation failures fall back to Compatibility. A GPU and driver supported by RT64 are still required. Upscayl inference itself needs Vulkan; the bundled pack works without running new AI jobs.
+
 For more headroom, choose Performance effects, lower grass density or resolution, or use After Play. Stable audio buffering adds latency to tolerate scheduling delays. Background throttling is best effort, not a hardware GPU limit.
 
 ## Scope and limitations
 
-Lighting, AO and contact shadows use visible screen-space depth. Water approximates sky and canopy; it does not mirror offscreen objects or Rayman. Vegetation uses reviewed textures and suitable geometry. Whole-screen replacements accept stable CPU-rendered screens; 3D transitions remain live to prevent stale overlays. No complete start-to-finish playthrough has been performed. Include the level, GPU and settings in issue reports.
+Lighting, AO and contact shadows use visible screen-space depth. Water approximates sky and canopy; it does not mirror offscreen objects or Rayman. Vegetation uses reviewed textures and suitable geometry. The optional HD character uses native deformation cages, with original rendering retained for unrecognized mesh variants; it does not replace gameplay code or collision. Whole-screen replacements accept stable CPU-rendered screens; 3D transitions remain live to prevent stale overlays. No complete start-to-finish playthrough has been performed. Include the level, GPU and settings in issue reports.
+
+## RecompLauncher
+
+The release includes a schema-validated `recomplauncher.json` for direct ROM setup, graphics settings, save backups and folder buttons. Under the launcher, saves/settings/logs use `recompdata`; generated texture caches use `recompdata/cache/hd`. The bundled pack remains read-only in the install folder. Regular standalone launch keeps its existing portable behavior. See [integration and validation report](docs/recomplauncher-support.md). Windows is tested; Linux/Proton, macOS and the live RecompLauncher UI are untested.
 
 ## Build
 
@@ -61,4 +81,4 @@ See [upstream build guide](docs/upstream-readme.md), [runtime patches](runtime-p
 
 Thanks to [n64hub](https://github.com/n64hub/rayman-2-recomp), [N64Recomp](https://github.com/N64Recomp/N64Recomp), [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime), [RT64](https://github.com/rt64/rt64), [RecompFrontend](https://github.com/N64Recomp/RecompFrontend) and [Upscayl](https://github.com/upscayl/upscayl). This fork was developed with AI assistance. Upstream also documents AI-assisted development. No upstream endorsement is implied.
 
-Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). Generated game textures stay on the player's machine.
+Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). The release includes the supplied game-derived texture pack. Additional captures stay on the player's machine. [HD model attribution and CC BY 4.0 license](assets/models/ATTRIBUTION.md).
