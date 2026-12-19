@@ -14,7 +14,7 @@ class NativeModelBindingTests(unittest.TestCase):
         cls.model = json.loads((ROOT/'assets/models/rayman/rayman.r2hd.json').read_text())
 
     def test_bindings_are_complete_and_normalized(self):
-        self.assertEqual(self.model['format'],1)
+        self.assertEqual(self.model['format'],2)
         self.assertEqual({p['name'] for p in self.model['profiles']},
                          {'body','scarf','foot','hand','head','hair_left','hair_right'})
         for p in self.model['profiles']:
@@ -25,7 +25,7 @@ class NativeModelBindingTests(unittest.TestCase):
                 self.assertTrue(all(0<=i<len(s['vertices']) for i in s['indices']))
                 for v in s['vertices']:
                     self.assertAlmostEqual(sum(v['weights']),1,places=6)
-                    self.assertTrue(all(0<=i<len(p['reference']) for i in v['joints']))
+                    self.assertTrue(all(0<=i<len(s.get('nativeReference',p['reference'])) for i in v['joints']))
                     self.assertTrue(all(math.isfinite(x) for x in v['position']+v['normal']+v['uv']))
 
     def test_native_translation_transfers_without_changing_hd_shape(self):
@@ -36,7 +36,7 @@ class NativeModelBindingTests(unittest.TestCase):
                     out = v['position'].copy()
                     for joint,weight in zip(v['joints'],v['weights']):
                         for k in range(3):
-                            original = p['reference'][joint][k]
+                            original = s.get('nativeReference',p['reference'])[joint][k]
                             out[k] += weight*((original+delta[k])-original)
                     for k in range(3):
                         self.assertAlmostEqual(out[k],v['position'][k]+delta[k],places=4)
@@ -59,6 +59,7 @@ class NativeModelBindingTests(unittest.TestCase):
     def test_bindings_use_stable_vertex_loads(self):
         for p in self.model['profiles']:
             for section in p['sections']:
+                if section.get('nativeReference'):continue
                 for vertex in section['vertices']:
                     for joint in vertex['joints']:
                         self.assertTrue(p['uvMask'][joint],
@@ -70,6 +71,55 @@ class NativeModelBindingTests(unittest.TestCase):
             for axis in range(3):
                 self.assertAlmostEqual(min(v[axis] for v in points),min(v[axis] for v in p['reference']),places=4)
                 self.assertAlmostEqual(max(v[axis] for v in points),max(v[axis] for v in p['reference']),places=4)
+
+    def test_native_face_surfaces_drive_eye_and_mouth_materials(self):
+        head=next(p for p in self.model['profiles'] if p['name']=='head')
+        faces={s['sourceMesh']:s for s in head['sections'] if s.get('nativeReference')}
+        self.assertEqual(set(faces),{3,7,11})
+        self.assertEqual([len(faces[i]['nativeReference']) for i in (3,7,11)],[6,9,9])
+        self.assertEqual([faces[i]['nativeSide'] for i in (3,7,11)],[0,1,-1])
+        self.assertFalse(any(head['uvMask'][60:]))
+        for section in faces.values():
+            reference=section['nativeReference']
+            for vertex in section['vertices'][::23]:
+                for channel in (3,4):
+                    base=sum(w*reference[j][channel] for j,w in zip(vertex['joints'],vertex['weights']))
+                    moved=sum(w*(reference[j][channel]+5.25) for j,w in zip(vertex['joints'],vertex['weights']))
+                    self.assertAlmostEqual(moved-base,5.25,places=5)
+
+    def test_face_expression_scale_preserves_translation_and_fits_feature(self):
+        head=next(p for p in self.model['profiles'] if p['name']=='head')
+        for section in head['sections']:
+            if not section.get('nativeReference'):continue
+            reference=section['nativeReference'];vertices=section['vertices']
+            for k in (0,2):
+                native_span=max(v[k] for v in reference)-min(v[k] for v in reference)
+                hd_span=max(v['position'][k] for v in vertices)-min(v['position'][k] for v in vertices)
+                scale=section['nativeDeformationScale'][k]
+                self.assertAlmostEqual(scale*native_span,hd_span,places=4)
+                center=sum(v[k] for v in reference)/len(reference)
+                deltas=[17+.35*(v[k]-center) for v in reference]
+                translation=sum(deltas)/len(deltas)
+                for vertex in vertices[::13]:
+                    offset=sum(w*(translation+scale*(deltas[j]-translation)) for j,w in zip(vertex['joints'],vertex['weights']))
+                    expected=17+.35*scale*sum(w*(reference[j][k]-center) for j,w in zip(vertex['joints'],vertex['weights']))
+                    self.assertAlmostEqual(offset,expected,places=4)
+
+    def test_repeating_hair_uvs_sample_matching_yellow(self):
+        from hd_textures import read_png_rgba
+        hair=[p for p in self.model['profiles'] if p['name'].startswith('hair_')]
+        colors=[]
+        for part in hair:
+            values=[]
+            for section in part['sections']:
+                width,height,pixels=read_png_rgba(ROOT/'assets/models/rayman'/self.model['textures'][section['texture']])
+                for vertex in section['vertices']:
+                    u,v=vertex['uv'];x=int((u%1)*width)%width;y=int((v%1)*height)%height
+                    values.append(pixels[(y*width+x)*4:(y*width+x)*4+3])
+            color=[sum(v[k] for v in values)/len(values) for k in range(3)]
+            self.assertGreater(color[0],200);self.assertLess(color[2],80)
+            colors.append(color)
+        for k in range(3):self.assertLess(abs(colors[0][k]-colors[1][k]),20)
 
     def test_limb_axes_follow_native_joint_conventions(self):
         self.assertEqual(native_axes([1,0,0],'hand'),[0,0,1])

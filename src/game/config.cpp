@@ -99,7 +99,7 @@ void r2::init_config() {
     }
     auto& sound = recompui::config::create_sound_tab();
     const std::vector<recomp::config::ConfigOptionEnumOption> latency = {{0,"Low","Low (32 ms)"},{1,"Balanced","Balanced (50 ms)"},{2,"Stable","Stable (80 ms)"}};
-    sound.add_enum_option("audio_buffer", "Audio Buffer", "A small reserve helps absorb scheduling spikes. Stable adds latency for machines that still crackle.", latency, uint32_t(1));
+    sound.add_enum_option("audio_buffer", "Audio Buffer", "A small reserve helps absorb scheduling spikes. Stable adds latency for machines that still crackle.", latency, uint32_t(2));
     auto applyAudio=[] { auto value=std::get<uint32_t>(recompui::config::get_sound_config().get_option_value("audio_buffer"));RT64::HD::audioBufferMs=value==0?32u:(value==2?80u:50u); };
     sound.add_option_change_callback("audio_buffer", [applyAudio](auto,auto,recomp::config::OptionChangeContext context){if(context==recomp::config::OptionChangeContext::Permanent)applyAudio();});
     recompui::config::create_mods_tab();

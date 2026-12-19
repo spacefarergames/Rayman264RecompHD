@@ -727,6 +727,36 @@
       "defaults": {
         "hd_ao": "30"
       }
+    },
+    {
+      "id": "audio_buffer",
+      "label": "Audio Buffer",
+      "group": "Sound",
+      "help": "Stable adds scheduling headroom to reduce audio underruns.",
+      "in": "sound",
+      "choices": [
+        {
+          "label": "Low",
+          "set": {
+            "audio_buffer": "\"Low\""
+          }
+        },
+        {
+          "label": "Balanced",
+          "set": {
+            "audio_buffer": "\"Balanced\""
+          }
+        },
+        {
+          "label": "Stable",
+          "set": {
+            "audio_buffer": "\"Stable\""
+          }
+        }
+      ],
+      "defaults": {
+        "audio_buffer": "\"Stable\""
+      }
     }
   ],
   "saves": [

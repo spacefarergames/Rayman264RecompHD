@@ -3,6 +3,7 @@
 #include <cstdio>
 int main() {
     using C=interop::ColorCombiner;
+    assert(RT64::HD::actorPngSampler()==NATIVE_SAMPLER_WRAP_WRAP);
     const auto material=RT64::HD::actorMaterialCombiner();
     for(bool second:{false}) {
         assert(material.decodeColorInput(0,second)==C::C_TEXEL0);

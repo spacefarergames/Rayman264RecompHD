@@ -1,0 +1,502 @@
+--- a/src/common/rt64_hd_actor_material.h
++++ b/src/common/rt64_hd_actor_material.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ #include "shared/rt64_color_combiner.h"
++#include "shared/rt64_render_flags.h"
+ namespace RT64 { namespace HD {
++inline uint32_t actorPngSampler() {return NATIVE_SAMPLER_WRAP_WRAP;}
+ inline interop::ColorCombiner actorMaterialCombiner(bool twoCycle=true) {
+     // RGB = TEXEL0 * SHADE; alpha = TEXEL0_ALPHA * PRIMITIVE_ALPHA.
+     // SHADE_ALPHA belongs to the original RSP fog factor, not model opacity.
+--- a/src/common/rt64_hd_composition.h
++++ b/src/common/rt64_hd_composition.h
+@@ -24,4 +24,11 @@
+     }
+     workload.gameCallCount=index;
+ }
++template<class Data> void reserveHDVertices(Data& d,uint32_t count) {
++    d.posFloats.reserve(count*3);d.velFloats.reserve(count*3);
++    d.tcFloats.reserve(count*2);d.tcVelFloats.reserve(count*2);d.normColBytes.reserve(count*4);
++    d.worldIndices.reserve(count);d.viewProjIndices.reserve(count);d.fogIndices.reserve(count);
++    d.lightIndices.reserve(count);d.lightCounts.reserve(count);d.lookAtIndices.reserve(count);
++    d.posTransformed.reserve(count);d.posScreen.reserve(count);
++}
+ } }
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -8,8 +8,9 @@
+ #include <unordered_map>
+ namespace RT64 { namespace HD {
+ inline std::atomic<float> bloom{0.20f}, lighting{0.30f}, shadows{0.35f}, ao{0.30f}, waterStrength{0.35f};
+-inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{50};
++inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{80};
+ inline std::atomic<unsigned> compatibilityMode{0};
++inline std::atomic<float> terrainCpuMs{0},actorCpuMs{0};
+ inline std::atomic<bool> raymanModel{true};
+ inline std::atomic<bool> planarShadows{true},planarWorld{true};
+ inline std::atomic<float> planarStrength{.35f},planarSoftness{.6f};
+--- a/src/hle/rt64_hd_actor.h
++++ b/src/hle/rt64_hd_actor.h
+@@ -2,9 +2,12 @@
+ #include "rt64_workload.h"
+ #include "common/rt64_hd_effects.h"
+ #include "common/rt64_hd_actor_material.h"
++#include "common/rt64_hd_composition.h"
+ #include "render/rt64_texture_cache.h"
+ #include "shared/rt64_f3d_defines.h"
+ #include <fstream>
++#include <algorithm>
++#include <cstring>
+ #include <iterator>
+ #include <map>
+ #include <array>
+@@ -19,7 +22,7 @@
+     std::array<uint16_t,4> joints{};
+     std::array<float,4> weights{};
+ };
+-struct ActorSection { int texture=-1,sourceMesh=-1;std::array<float,4> color{1,1,1,1};std::vector<ActorVertex> vertices;std::vector<uint32_t> indices; };
++struct ActorSection { int texture=-1,sourceMesh=-1,nativeSide=0;std::array<float,3> nativeDeformationScale{1,1,1};std::vector<std::array<float,5>> nativeReference;std::array<float,4> color{1,1,1,1};std::vector<ActorVertex> vertices;std::vector<uint32_t> indices; };
+ struct ActorProfile {
+     std::string name;
+     std::vector<std::array<float,5>> reference;
+@@ -36,7 +39,7 @@
+             std::ifstream file(root/"rayman.r2hd.json");
+             if(!file)return result;
+             json doc;file>>doc;
+-            if(doc.at("format").get<int>()!=1||doc.at("profiles").size()>32||doc.at("textures").size()>32)throw std::runtime_error("invalid model format");
++            if(doc.at("format").get<int>()!=2||doc.at("profiles").size()>32||doc.at("textures").size()>32)throw std::runtime_error("invalid model format");
+             for(const auto& name:doc.at("textures")) {
+                 const auto path=std::filesystem::path(name.get<std::string>());
+                 if(path.is_absolute()||path.has_parent_path())throw std::runtime_error("invalid image path");
+@@ -55,14 +58,16 @@
+                 if(profile.reference.size()<4||profile.reference.size()>512||profile.uvMask.size()!=profile.reference.size())throw std::runtime_error("invalid native cage");
+                 for(const auto& s:p.at("sections")) {
+                     ActorSection section;section.texture=s.at("texture");
+-                    section.sourceMesh=s.value("sourceMesh",-1);section.color=s.at("color").get<std::array<float,4>>();
++                    section.nativeDeformationScale=s.value("nativeDeformationScale",std::array<float,3>{1,1,1});for(float scale:section.nativeDeformationScale)if(!std::isfinite(scale)||scale<=0||scale>20)throw std::runtime_error("invalid face scale");section.sourceMesh=s.value("sourceMesh",-1);section.nativeSide=s.value("nativeSide",0);section.nativeReference=s.value("nativeReference",std::vector<std::array<float,5>>{});
++                    if(!section.nativeReference.empty() && section.nativeReference.size()!=6 && section.nativeReference.size()!=9)throw std::runtime_error("invalid native face reference");
++                    section.color=s.at("color").get<std::array<float,4>>();
+                     if(section.texture<-1||section.texture>=int(result.images.size()))throw std::runtime_error("invalid material index");
+                     for(const auto& v:s.at("vertices")) {
+                         ActorVertex vertex;
+                         vertex.position=v.at("position").get<std::array<float,3>>();vertex.normal=v.at("normal").get<std::array<float,3>>();
+                         vertex.uv=v.at("uv").get<std::array<float,2>>();vertex.joints=v.at("joints").get<std::array<uint16_t,4>>();vertex.weights=v.at("weights").get<std::array<float,4>>();
+                         float sum=0;
+-                        for(int k=0;k<4;++k){if(vertex.joints[k]>=profile.reference.size()||!std::isfinite(vertex.weights[k])||vertex.weights[k]<0)throw std::runtime_error("invalid deformation binding");sum+=vertex.weights[k];}
++                        for(int k=0;k<4;++k){if(vertex.joints[k]>=(section.nativeReference.empty()?profile.reference.size():section.nativeReference.size())||!std::isfinite(vertex.weights[k])||vertex.weights[k]<0)throw std::runtime_error("invalid deformation binding");sum+=vertex.weights[k];}
+                         if(std::abs(sum-1)>0.001f)throw std::runtime_error("unnormalized deformation weights");
+                         for(float x:vertex.position)if(!std::isfinite(x))throw std::runtime_error("invalid position");
+                         section.vertices.push_back(vertex);
+@@ -84,9 +89,10 @@
+ }
+ 
+ inline bool actorProfileMatches(const ActorProfile& p,const std::vector<uint32_t>& vertices,const DrawData& d) {
+-    if(vertices.size()!=p.reference.size())return false;
++    if(p.name=="head"){if(vertices.size()<60 || vertices.size()>128)return false;}
++    else if(vertices.size()!=p.reference.size())return false;
+     unsigned probes=0;
+-    for(size_t i=0;i<vertices.size();++i)if(p.uvMask[i]) {
++    for(size_t i=0;i<std::min(vertices.size(),p.reference.size());++i)if(p.uvMask[i]) {
+         ++probes;const auto v=vertices[i];
+         for(int k=0;k<2;++k)if(std::abs(d.tcFloats[v*2+k]-p.reference[i][3+k])>0.015f)return false;
+     }
+@@ -109,7 +115,74 @@
+     return t*t*(3-2*t);
+ }
+ 
++inline bool emitNativeFace(Workload& workload,const ActorProfile& profile,const ActorSection& section,
++    const std::vector<uint32_t>& native,const std::vector<uint32_t>& actual,const DrawCall& source,bool debugPositions,GameCall& call) {
++    const auto& reference=section.nativeReference;
++    if(reference.size()!=actual.size() || reference.empty() || source.tileCount==0)return false;
++    auto& d=workload.drawData;
++    struct Assignment {float cost;uint32_t reference,actual;};
++    std::vector<Assignment> candidates;
++    for(uint32_t i=0;i<reference.size();++i) {
++        std::vector<std::pair<float,uint32_t>> nearest;
++        for(uint32_t j=0;j<std::min(native.size(),profile.reference.size());++j)if(profile.uvMask[j]) {
++            float distance=0;for(int k=0;k<3;++k){float delta=reference[i][k]-profile.reference[j][k];distance+=delta*delta;}
++            nearest.emplace_back(distance,j);
++        }
++        if(nearest.size()<4)return false;
++        std::partial_sort(nearest.begin(),nearest.begin()+4,nearest.end());
++        std::array<float,3> expected{reference[i][0],reference[i][1],reference[i][2]};float total=0;
++        for(int j=0;j<4;++j)total+=1/std::max(nearest[j].first,1.0f);
++        for(int j=0;j<4;++j)for(int k=0;k<3;++k)
++            expected[k]+=(d.posFloats[native[nearest[j].second]*3+k]-profile.reference[nearest[j].second][k])/(std::max(nearest[j].first,1.0f)*total);
++        for(uint32_t j=0;j<actual.size();++j){float cost=0;for(int k=0;k<3;++k){float delta=expected[k]-d.posFloats[actual[j]*3+k];cost+=delta*delta;}candidates.push_back({cost,i,j});}
++    }
++    std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){if(a.cost!=b.cost)return a.cost<b.cost;return a.reference==b.reference?a.actual<b.actual:a.reference<b.reference;});
++    std::array<uint32_t,32> mapped{};std::array<bool,32> assigned{},used{};
++    for(auto candidate:candidates)if(!assigned[candidate.reference] && !used[candidate.actual]) {
++        mapped[candidate.reference]=actual[candidate.actual];assigned[candidate.reference]=used[candidate.actual]=true;
++    }
++    const auto anchor=actual[0];const auto world=d.worldIndices[anchor],transform=d.viewProjIndices[anchor];
++    const uint32_t start=d.vertexCount();
++    std::array<float,3> translation{};
++    for(uint32_t i=0;i<reference.size();++i)for(int k=0;k<3;++k)translation[k]+=(d.posFloats[mapped[i]*3+k]-reference[i][k])/float(reference.size());
++    for(const auto& v:section.vertices) {
++        auto position=v.position;std::array<float,2> uv{};std::array<float,4> color{};
++        const bool lit=d.lightCounts[anchor]>0;
++        for(int j=0;j<4;++j) {
++            const auto joint=v.joints[j];const auto index=mapped[joint];
++            for(int k=0;k<3;++k){position[k]+=v.weights[j]*(translation[k]+section.nativeDeformationScale[k]*(d.posFloats[index*3+k]-reference[joint][k]-translation[k]));color[k]+=v.weights[j]*(lit?float(int8_t(d.normColBytes[index*4+k])):float(d.normColBytes[index*4+k]));}
++            color[3]+=v.weights[j]*d.normColBytes[index*4+3];
++            for(int k=0;k<2;++k)uv[k]+=v.weights[j]*d.tcFloats[index*2+k];
++        }
++        d.posFloats.insert(d.posFloats.end(),position.begin(),position.end());d.velFloats.insert(d.velFloats.end(),{0,0,0});
++        d.tcFloats.insert(d.tcFloats.end(),uv.begin(),uv.end());d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
++        float length=lit?std::sqrt(color[0]*color[0]+color[1]*color[1]+color[2]*color[2]):1;
++        for(int k=0;k<3;++k)d.normColBytes.push_back(lit?uint8_t(int8_t(std::lround(color[k]*127/std::max(length,.001f)))):uint8_t(std::clamp(color[k],0.0f,255.0f)));
++        d.normColBytes.push_back(uint8_t(std::clamp(color[3],0.0f,255.0f)));
++        d.worldIndices.push_back(world);d.viewProjIndices.push_back(transform);d.fogIndices.push_back(d.fogIndices[anchor]);d.lightIndices.push_back(d.lightIndices[anchor]);d.lightCounts.push_back(d.lightCounts[anchor]);d.lookAtIndices.push_back(d.lookAtIndices[anchor]);
++        if(debugPositions){const auto clip=hlslpp::mul(hlslpp::mul(hlslpp::float4(position[0],position[1],position[2],1),d.worldTransforms[world]),d.viewProjTransforms[transform]);d.posTransformed.push_back(clip);const auto& vp=d.rspViewports[transform];float w=std::abs(float(clip.w))<1e-6f?1e-6f:float(clip.w);d.posScreen.push_back(clip.xyz/hlslpp::float3(w,-w,w)*vp.scale+vp.translate);}
++        else{d.posTransformed.emplace_back(0,0,0,1);d.posScreen.emplace_back(0,0,0);}
++    }
++    call={};call.callDesc=source;auto& desc=call.callDesc;
++    desc.hdGenerated=true;desc.hdHiddenNative=false;desc.triangleCount=uint32_t(section.indices.size()/3);desc.loadCount=0;
++    desc.geometryMode=(source.geometryMode&~source.cullBothMask)|source.shadingSmoothMask;
++    desc.minWorldMatrix=desc.maxWorldMatrix=world;desc.coverPossible=desc.coversViewport=false;desc.extendedFlags={};desc.extendedType=DrawExtendedType::None;
++    // Retain the original material, animated UVs, TLUT, fog and opacity. This call
++    // is placed directly after the source draw, before another TMEM load can run.
++    call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
++    for(auto index:section.indices)d.faceIndices.push_back(start+index);
++    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
++        static std::map<int,uint64_t> previous;static uint64_t changes=0;
++        uint64_t signature=1469598103934665603ULL;
++        for(uint32_t k=0;k<source.tileCount;++k)signature=(signature^d.callTiles[source.tileIndex+k].hdTurfHash)*1099511628211ULL;
++        for(auto index:actual)for(int k=0;k<2;++k){uint32_t bits;std::memcpy(&bits,&d.tcFloats[index*2+k],4);signature=(signature^bits)*1099511628211ULL;}
++        auto& last=previous[section.sourceMesh];if(last && last!=signature){++changes;if(changes<25)fprintf(stderr,"HD face animation: native surface %d material/UV transition %llu\n",section.sourceMesh,(unsigned long long)changes);}last=signature;
++    }
++    return true;
++}
++
+ inline void replaceRaymanModel(Workload& workload,TextureCache& cache,uint32_t nativeCount,bool debugPositions) {
++    const auto cpuBegin=std::chrono::steady_clock::now();actorCpuMs=0;
+     // Loading occurs during the first (menu) workload. Missing or invalid assets
+     // leave every native draw intact. No game memory, animation clock or AI changes.
+     auto& asset=raymanAsset();
+@@ -117,7 +190,11 @@
+     static std::unordered_map<TextureCache*,std::array<uint64_t,32>> queued;
+     auto& requested=queued[&cache];
+     std::array<bool,32> ready{};
++    std::array<bool,32> needed{};
++    for(const auto& profile:asset.profiles)for(const auto& section:profile.sections)
++        if(section.texture>=0 && section.nativeReference.empty() && !(profile.name=="head" && section.sourceMesh>=3 && section.sourceMesh<=14))needed[section.texture]=true;
+     for(size_t i=0;i<asset.images.size();++i) {
++        if(!needed[i])continue;
+         const uint64_t hash=0x5241594844000000ULL+i;
+         uint32_t index=0;ready[i]=cache.useTexture(hash,workload.submissionFrame,index);
+         if(!ready[i]&&(!requested[i]||workload.submissionFrame>requested[i]+120)) {
+@@ -133,7 +210,7 @@
+     bool haveBody=false;
+     for(const auto& group:worldVertices)for(const auto& p:asset.profiles)if(actorProfileMatches(p,group.second,d)) {
+         bool texturesReady=true;
+-        for(const auto& s:p.sections)if(s.texture>=0&&!ready[s.texture])texturesReady=false;
++        for(const auto& s:p.sections)if(s.texture>=0 && needed[s.texture] && !ready[s.texture])texturesReady=false;
+         if(texturesReady){matched[group.first]=&p;if(p.name=="body")haveBody=true;}
+         break;
+     }
+@@ -161,6 +238,9 @@
+             }
+         }
+     }while(pruned);
++    uint32_t extra=0;
++    for(auto& entry:matched)for(auto& section:entry.second->sections)if(!(entry.second->name=="head" && section.sourceMesh>=4 && section.sourceMesh<=14 && section.nativeReference.empty()))extra+=uint32_t(section.vertices.size());
++    reserveHDVertices(d,d.vertexCount()+extra);
+     uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),parts=0;
+     for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
+         auto& pair=workload.fbPairs[fi];
+@@ -169,11 +249,34 @@
+         for(uint32_t pi=0;pi<pair.projectionCount;++pi) {
+             auto& projection=pair.projections[pi];
+             const auto nativeCalls=projection.gameCallCount;
++            std::map<uint32_t,uint32_t> faceInsertions;
+             for(uint32_t ci=0;ci<nativeCalls;++ci) {
+                 const auto source=projection.gameCalls[ci].callDesc;
+                 if(source.hdGenerated||!projection.usesViewport())continue;
+                 const uint32_t first=cursor;cursor+=source.triangleCount*3;
+                 if(already||projection.type!=Projection::Type::Perspective)continue;
++                if(source.triangleCount && first+source.triangleCount*3<=d.faceIndices.size()) {
++                    const auto world=d.worldIndices[d.faceIndices[first]];
++                    auto found=matched.find(world);
++                    if(found!=matched.end() && found->second->name=="head" && source.triangleCount<=16) {
++                        std::vector<uint32_t> actual;bool mixed=false;
++                        for(uint32_t k=0;k<source.triangleCount*3;++k){auto id=d.faceIndices[first+k];mixed|=d.worldIndices[id]!=world;actual.push_back(id);}
++                        std::sort(actual.begin(),actual.end());actual.erase(std::unique(actual.begin(),actual.end()),actual.end());
++                        float side=0;for(auto id:actual)side+=d.posFloats[id*3];
++                        const int nativeSide=actual.size()==6?0:(side>0?1:-1);
++                        if(!mixed)for(const auto& section:found->second->sections) {
++                            if(section.nativeReference.empty() || section.nativeReference.size()!=actual.size() || section.nativeSide!=nativeSide)continue;
++                            GameCall face;
++                            if(emitNativeFace(workload,*found->second,section,worldVertices[world],actual,source,debugPositions,face)) {
++                                const uint32_t inserted=projection.gameCallCount;projection.addGameCall(face);++pair.gameCallCount;
++                                projection.gameCalls[ci].callDesc.hdHiddenNative=true;faceInsertions[ci]=inserted;
++                            }
++                            break;
++                        }
++                        // Preserve an unrecognized native facial draw in full.
++                        continue;
++                    }
++                }
+                 for(uint32_t tr=0;tr<source.triangleCount;++tr) {
+                     const uint32_t offset=first+tr*3;
+                     if(offset+2>=d.faceIndices.size())continue;
+@@ -185,6 +288,7 @@
+                         const auto& p=*match->second;const auto& native=worldVertices[world];
+                         const uint32_t anchor=native[0];const uint16_t transform=d.viewProjIndices[anchor];
+                         for(const auto& section:p.sections) {
++                            if(p.name=="head" && section.sourceMesh>=3 && section.sourceMesh<=14)continue;
+                             float opacity=section.color[3];
+                             const bool lid=p.name=="head"&&(section.sourceMesh==9||section.sourceMesh==10||section.sourceMesh==13||section.sourceMesh==14);
+                             if(lid)opacity=nativeEyelidClosure(p,native,d,section.sourceMesh==9||section.sourceMesh==10);
+@@ -193,6 +297,7 @@
+                             // would cover the eyes even in the neutral pose.
+                             if(opacity<=0.001f)continue;
+                             const uint32_t start=d.vertexCount();
++                            const bool nativeLighting=d.lightCounts[anchor] && !std::getenv("RAYMAN2_MODEL_UNLIT");
+                             for(const auto& v:section.vertices) {
+                                 std::array<float,3> position=v.position;
+                                 for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k]);
+@@ -200,7 +305,6 @@
+                                 float width=1,height=1;
+                                 if(section.texture>=0){width=float(asset.images[section.texture].width);height=float(asset.images[section.texture].height);}
+                                 d.tcFloats.insert(d.tcFloats.end(),{v.uv[0]*width,v.uv[1]*height});d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
+-                                const bool nativeLighting=d.lightCounts[anchor] && !std::getenv("RAYMAN2_MODEL_UNLIT");
+                                 if(nativeLighting) {
+                                     // Rayman's native light directions are prepared for
+                                     // each quantized part. Transport its animated cage
+@@ -245,7 +349,7 @@
+                                 desc.tileIndex=uint32_t(d.callTiles.size());desc.tileCount=1;desc.textureOn=1;
+                                 d.callTiles.push_back(tile);
+                                 interop::RDPTile rdp{};rdp.fmt=G_IM_FMT_RGBA;rdp.siz=G_IM_SIZ_32b;rdp.shifts=rdp.shiftt=1;
+-                                rdp.lrs=float(im.width-1);rdp.lrt=float(im.height-1);rdp.cms=rdp.cmt=G_TX_CLAMP;rdp.nativeSampler=NATIVE_SAMPLER_CLAMP_CLAMP;
++                                rdp.lrs=float(im.width-1);rdp.lrt=float(im.height-1);rdp.cms=rdp.cmt=G_TX_WRAP;rdp.masks=int(im.width);rdp.maskt=int(im.height);rdp.nativeSampler=actorPngSampler();
+                                 d.rdpTiles.push_back(rdp);d.gpuTiles.emplace_back();
+                             }else{desc.tileCount=0;desc.textureOn=0;desc.colorCombiner.L=0x00ffffff;desc.colorCombiner.H=0xfffe793c;}
+                             call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
+@@ -259,6 +363,21 @@
+                     // submission is hidden, after a replacement has been emitted.
+                     projection.gameCalls[ci].callDesc.hdHiddenNative=true;
+                 }
++            }
++            if(!faceInsertions.empty()) {
++                // Sprite ranges use projection-local call indices. Include the
++                // inserted facial draw when it belongs to a sprite's range.
++                for(auto& sprite:workload.spriteCommands)if(sprite.fbPairIndex==fi && sprite.projIndex==pi) {
++                    const uint32_t begin=sprite.callIndex,end=begin+sprite.callCount;
++                    uint32_t shift=0,inside=0;
++                    for(const auto& insertion:faceInsertions){shift+=insertion.first<begin;inside+=insertion.first>=begin && insertion.first<end;}
++                    sprite.callIndex+=shift;sprite.callCount+=inside;
++                }
++                auto calls=std::move(projection.gameCalls);std::vector<GameCall> ordered;ordered.reserve(calls.capacity());
++                std::unordered_set<uint32_t> inserted;
++                for(uint32_t i=0;i<nativeCalls;++i){ordered.push_back(std::move(calls[i]));auto next=faceInsertions.find(i);if(next!=faceInsertions.end()){ordered.push_back(std::move(calls[next->second]));inserted.insert(next->second);}}
++                for(uint32_t i=nativeCalls;i<projection.gameCallCount;++i)if(!inserted.count(i))ordered.push_back(std::move(calls[i]));
++                projection.gameCalls=std::move(ordered);
+             }
+         }
+     }
+@@ -288,7 +407,8 @@
+         auto& p=workload.fbPairs[fi].projections[pi];for(uint32_t ci=0;ci<p.gameCallCount;++ci)p.gameCalls[ci].callDesc.callIndex=index++;
+     }
+     workload.gameCallCount=index;
++    actorCpuMs=float(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuBegin).count());
+     static uint64_t last=0;
+-    if(parts&&steadyMs()>last+2000){if(std::getenv("RAYMAN2_HD_DIAGNOSTICS"))fprintf(stderr,"HD Rayman: %u animated parts replaced, native simulation retained\n",parts);last=steadyMs();}
++    if(parts&&steadyMs()>last+2000){if(std::getenv("RAYMAN2_HD_DIAGNOSTICS"))fprintf(stderr,"HD Rayman: %u animated parts replaced, native simulation retained, cpu=%.3fms\n",parts,actorCpuMs.load());last=steadyMs();}
+ }
+ } }
+--- a/src/hle/rt64_hd_grass.h
++++ b/src/hle/rt64_hd_grass.h
+@@ -38,6 +38,7 @@
+ }
+ struct GrassBend { float x=0, y=0, flat=0, last=0; };
+ inline void generateTerrainDetails(Workload& workload,bool debugPositions=false) {
++    terrainCpuMs=0;
+     if ((!grass.load() || grassDensity.load() <= 0) && (!particles.load() || particleDensity.load() <= 0) && (!leaves.load() || leafDensity.load()<=0)) return;
+     const auto cpuBegin=std::chrono::steady_clock::now();
+     auto& data = workload.drawData;
+@@ -54,10 +55,14 @@
+     uint32_t tufts=0, leafClusters=0, motes=0, testedCells=0, camerasFound=0, turfCalls=0;
+     float maxTerrainUp=0, nearestTerrain=1e9f, lastRenderScale=0, maxAnchorDrift=0;
+     uint32_t anchorChecks=0;
+-    const uint32_t tuftBudget = uint32_t(2500+grassDensity.load()*9000);
++    const bool economical=effectiveQuality()==0;
++    const float terrainRange=economical?22.0f:30.0f;
++    const uint32_t tuftBudget = uint32_t((economical?1800:2500)+grassDensity.load()*(economical?5200:9000));
+     const uint32_t leafBudget=effectiveQuality()==0?uint32_t(60+leafDensity.load()*400):uint32_t(100+leafDensity.load()*650);
+     const uint32_t moteBudget = uint32_t(8+particleDensity.load()*56);
+     const float spacing = 0.34f-grassDensity.load()*0.20f;
++    reserveHDVertices(data,data.vertexCount()+tuftBudget*12+leafBudget*35+moteBudget*5+16000);
++    data.faceIndices.reserve(data.faceIndices.size()+tuftBudget*24+leafBudget*90+16000);
+     std::unordered_set<uint64_t> cells;
+     for (uint32_t fi=0;fi<workload.fbPairCount;++fi) {
+         auto& pair=workload.fbPairs[fi];
+@@ -236,7 +241,7 @@
+                     modelScale=std::exp2(std::round(std::log2(modelScale)*32.0f)/32.0f);
+                     const float localSpacing=(leaf?(0.95f-leafDensity.load()*0.30f):spacing)/modelScale;
+                     const hlslpp::float3 localEye=hlslpp::mul(hlslpp::float4(eye,1),inverseLocalToWorld).xyz;
+-                    const float localRadius=34.0f/modelScale;
++                    const float localRadius=(terrainRange+4.0f)/modelScale;
+                     float minX=std::max(std::min({float(local[0][axisA]),float(local[1][axisA]),float(local[2][axisA])}),float(localEye[axisA])-localRadius);
+                     float maxX=std::min(std::max({float(local[0][axisA]),float(local[1][axisA]),float(local[2][axisA])}),float(localEye[axisA])+localRadius);
+                     float minY=std::max(std::min({float(local[0][axisB]),float(local[1][axisB]),float(local[2][axisB])}),float(localEye[axisB])-localRadius);
+@@ -255,39 +260,73 @@
+                     contexts.push_back({inverseLocalToWorld,tangent,bitangent,localNormal,modelScale,sourceWorld,leaf,plantProfile(turfHash)->kind});
+                     // Reuse the immutable triangle lattice. Wind, player bending,
+                     // palette shading and camera culling still update every frame.
+-                    struct GridRoot {hlslpp::float3 local;float u,v;uint32_t hash;int gx,gy;};
+-                    struct GridEntry {std::array<hlslpp::float3,3> local{};float spacing=0;int x0=0,x1=-1,y0=0,y1=-1;uint32_t limit=0;std::vector<GridRoot> roots;};
++                    struct GridRoot {hlslpp::float3 local;float u,v;uint32_t hash;int gx,gy;std::array<float,4> color;};
++                    struct GridChunk {std::vector<GridRoot> roots;float last=0;};
++                    struct GridEntry {std::array<hlslpp::float3,3> local{};float spacing=0,last=0;float uv[3][2]{};bool hd=false;std::unordered_map<uint64_t,GridChunk> chunks;};
+                     static std::unordered_map<uint64_t,GridEntry> grids;
+-                    static size_t cachedCapacity=0;
+-                    if(grids.size()>2048 || cachedCapacity>200000) {grids.clear();cachedCapacity=0;}
++                    static size_t cachedCapacity=0,cachedChunks=0;
++                    static float lastTrim=0;
++                    if(time>lastTrim+1.0f && (grids.size()>2048 || cachedCapacity>262144 || cachedChunks>4096)) {
++                        // Evict cold chunks gradually; never clear the entire hot
++                        // scene cache on a camera refresh or a capacity threshold.
++                        unsigned removed=0;
++                        for(auto grid=grids.begin();grid!=grids.end() && removed<128;) {
++                            for(auto chunk=grid->second.chunks.begin();chunk!=grid->second.chunks.end() && removed<128;) {
++                                if(time-chunk->second.last>3.0f){cachedCapacity-=chunk->second.roots.capacity();--cachedChunks;++removed;chunk=grid->second.chunks.erase(chunk);}else ++chunk;
++                            }
++                            if(grid->second.chunks.empty() && time-grid->second.last>3.0f)grid=grids.erase(grid);else ++grid;
++                        }
++                        lastTrim=time;
++                    }
+                     const int x0=int(std::floor(minX/localSpacing)),x1=int(std::floor(maxX/localSpacing));
+                     const int y0=int(std::floor(minY/localSpacing)),y1=int(std::floor(maxY/localSpacing));
+                     if(x1<x0 || y1<y0)continue;
+-                    const uint32_t cellLimit=uint32_t(std::min<uint64_t>(uint64_t(x1-x0+1)*uint64_t(y1-y0+1),70000-testedCells));
+-                    auto& grid=grids[(uint64_t(triangleSeed)<<32)^turfHash^uint64_t(drop)];
+-                    bool same=grid.spacing==localSpacing && grid.x0==x0 && grid.x1==x1 && grid.y0==y0 && grid.y1==y1 && grid.limit==cellLimit;
+-                    for(int k=0;k<3 && same;++k)for(int axis=0;axis<3;++axis)same=same && float(grid.local[k][axis])==float(local[k][axis]);
++                    const uint64_t gridKey=(uint64_t(triangleSeed)<<32)^turfHash^uint64_t(drop)^grassHash(int(local[0].x),int(local[0].y),int(local[0].z));
++                    auto& grid=grids[gridKey];const bool hd=textures.load();
++                    bool same=grid.spacing==localSpacing && grid.hd==hd;
++                    for(int k=0;k<3 && same;++k){for(int axis=0;axis<3;++axis)same=same && float(grid.local[k][axis])==float(local[k][axis]);for(int c=0;c<2;++c)same=same && grid.uv[k][c]==uv[k][c];}
+                     if(!same) {
+-                        cachedCapacity-=grid.roots.capacity();
+-                        grid.local={local[0],local[1],local[2]};grid.spacing=localSpacing;
+-                        grid.x0=x0;grid.x1=x1;grid.y0=y0;grid.y1=y1;grid.limit=cellLimit;grid.roots.clear();
+-                        uint32_t cellsBuilt=0;
+-                        for(int gx=x0;gx<=x1 && cellsBuilt<cellLimit;++gx)
+-                        for(int gy=y0;gy<=y1 && cellsBuilt<cellLimit;++gy) {
+-                            ++cellsBuilt;
+-                            const auto h=grassHash(gx,gy,drop)^triangleSeed;
+-                            float gridA=(gx+0.18f+float(h&255)/400.0f)*localSpacing;
+-                            float gridB=(gy+0.18f+float((h>>8)&255)/400.0f)*localSpacing;
+-                            float bx=gridA-float(local[0][axisA]),by=gridB-float(local[0][axisB]);
+-                            float u=(bx*float(localAC[axisB])-by*float(localAC[axisA]))/localArea;
+-                            float vv=(float(localAB[axisA])*by-float(localAB[axisB])*bx)/localArea;
+-                            if(u<0 || vv<0 || u+vv>1)continue;
+-                            grid.roots.push_back({local[0]+localAB*u+localAC*vv,u,vv,h,gx,gy});
+-                        }
+-                    }
+-                    if(!same)cachedCapacity+=grid.roots.capacity();
+-                    testedCells+=cellLimit;
+-                    for(const auto& cached:grid.roots) {
++                        for(auto& item:grid.chunks){cachedCapacity-=item.second.roots.capacity();--cachedChunks;}
++                        grid.chunks.clear();grid.local={local[0],local[1],local[2]};grid.spacing=localSpacing;grid.hd=hd;
++                        for(int k=0;k<3;++k)for(int c=0;c<2;++c)grid.uv[k][c]=uv[k][c];
++                    }
++                    grid.last=time;
++                    const int chunkSize=16;
++                    const int chunkX0=int(std::floor(float(x0)/chunkSize)),chunkX1=int(std::floor(float(x1)/chunkSize));
++                    const int chunkY0=int(std::floor(float(y0)/chunkSize)),chunkY1=int(std::floor(float(y1)/chunkSize));
++                    for(int cx=chunkX0;cx<=chunkX1 && testedCells<70000;++cx)for(int cy=chunkY0;cy<=chunkY1 && testedCells<70000;++cy) {
++                        const uint64_t chunkKey=(uint64_t(uint32_t(cx))<<32)|uint32_t(cy);
++                        auto inserted=grid.chunks.try_emplace(chunkKey);auto& chunk=inserted.first->second;chunk.last=time;
++                        if(inserted.second) {
++                            ++cachedChunks;
++                            for(int gx=cx*chunkSize;gx<(cx+1)*chunkSize;++gx)for(int gy=cy*chunkSize;gy<(cy+1)*chunkSize;++gy) {
++                                const auto h=grassHash(gx,gy,drop)^triangleSeed;
++                                const float gridA=(gx+0.18f+float(h&255)/400.0f)*localSpacing;
++                                const float gridB=(gy+0.18f+float((h>>8)&255)/400.0f)*localSpacing;
++                                const float bx=gridA-float(local[0][axisA]),by=gridB-float(local[0][axisB]);
++                                const float u=(bx*float(localAC[axisB])-by*float(localAC[axisA]))/localArea;
++                                const float vv=(float(localAB[axisA])*by-float(localAB[axisB])*bx)/localArea;
++                                if(u<0 || vv<0 || u+vv>1)continue;
++                                const float texU=uv[0][0]+(uv[1][0]-uv[0][0])*u+(uv[2][0]-uv[0][0])*vv;
++                                const float texV=uv[0][1]+(uv[1][1]-uv[0][1])*u+(uv[2][1]-uv[0][1])*vv;
++                                std::array<float,4> texColor{70,100,25,255};
++                                if(profile && hd)texColor=plantColor(*profile,texU,texV);
++                                else if(image!=turfColors.end()) {
++                                    const auto& pixels=image->second;
++                                    const int sx=(int(std::floor(texU))%int(pixels.width)+int(pixels.width))%int(pixels.width);
++                                    const int sy=(int(std::floor(texV))%int(pixels.height)+int(pixels.height))%int(pixels.height);
++                                    for(int c=0;c<3;++c)texColor[c]=pixels.pixels[sy*pixels.width+sx][c];texColor[3]=pixels.alpha[sy*pixels.width+sx];
++                                }
++                                if(leafyPixel(texColor))chunk.roots.push_back({local[0]+localAB*u+localAC*vv,u,vv,h,gx,gy,texColor});
++                            }
++                            cachedCapacity+=chunk.roots.capacity();
++                        }
++                        const int minCellX=std::max(x0,cx*chunkSize),maxCellX=std::min(x1,(cx+1)*chunkSize-1);
++                        const int minCellY=std::max(y0,cy*chunkSize),maxCellY=std::min(y1,(cy+1)*chunkSize-1);
++                        const uint32_t checked=std::min(uint32_t((maxCellX-minCellX+1)*(maxCellY-minCellY+1)),70000-testedCells);testedCells+=checked;
++                        for(const auto& cached:chunk.roots) {
++                            if(cached.gx<minCellX || cached.gx>maxCellX || cached.gy<minCellY || cached.gy>maxCellY || uint32_t((cached.gx-minCellX)*(maxCellY-minCellY+1)+cached.gy-minCellY)>=checked)continue;
++
+                         const auto h=cached.hash;const auto gx=cached.gx,gy=cached.gy;
+                         const float u=cached.u,vv=cached.v;
+                         const auto localRoot=cached.local+localNormal*(0.006f/modelScale);
+@@ -299,7 +338,7 @@
+                         const float rootW=float(rootClip.w);
+                         if(rootW<=0 || std::abs(float(rootClip.x))>rootW*1.8f || std::abs(float(rootClip.y))>rootW*1.5f) continue;
+                         float distance=std::sqrt(float(hlslpp::dot(root-eye,root-eye)));
+-                        float fade=std::clamp((30.0f-distance)/10.0f,0.0f,1.0f);
++                        float fade=std::clamp((terrainRange-distance)/(economical?8.0f:10.0f),0.0f,1.0f);
+                         if(fade<=0) continue;
+                         uint64_t key=(uint64_t(h)<<32)|grassHash(gx,gy,int(triangleSeed));
+                         if(!cells.insert(key).second) continue;
+@@ -313,30 +352,22 @@
+                                 maxAnchorDrift=std::max(maxAnchorDrift,std::sqrt(float(hlslpp::dot(delta,delta))));++anchorChecks;
+                             }
+                         }
+-                        std::array<float,3> color{70,100,25};
+-                        const float texU=uv[0][0]+(uv[1][0]-uv[0][0])*u+(uv[2][0]-uv[0][0])*vv;
+-                        const float texV=uv[0][1]+(uv[1][1]-uv[0][1])*u+(uv[2][1]-uv[0][1])*vv;
+-                        std::array<float,4> texColor{70,100,25,255};
+-                        if(profile && textures.load())texColor=plantColor(*profile,texU,texV);
+-                        else if(image!=turfColors.end()) {
+-                            const auto& pixels=image->second;
+-                            const int sx=(int(std::floor(texU))%int(pixels.width)+int(pixels.width))%int(pixels.width);
+-                            const int sy=(int(std::floor(texV))%int(pixels.height)+int(pixels.height))%int(pixels.height);
+-                            for(int c=0;c<3;++c)texColor[c]=pixels.pixels[sy*pixels.width+sx][c];
+-                            texColor[3]=pixels.alpha[sy*pixels.width+sx];
+-                        }
+-                        // Attach growth to actual leaf/turf texels, excluding cutout
+-                        // gaps, grey rock and the brown wood between painted leaves.
+-                        if(!leafyPixel(texColor))continue;
++                        std::array<float,3> color{};
++                        const auto& texColor=cached.color;
+                         for(int c=0;c<3;++c)color[c]=texColor[c]*(shade[0][c]+(shade[1][c]-shade[0][c])*u+(shade[2][c]-shade[0][c])*vv);
+                         static bool notedColor=false;
+                         if(!notedColor && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {fprintf(stderr,"HD turf color: hash=%llx RGB=(%.0f %.0f %.0f), pixel=(%u %u %u)\n",(unsigned long long)turfHash,color[0],color[1],color[2],image==turfColors.end()?0:image->second.pixels[0][0],image==turfColors.end()?0:image->second.pixels[0][1],image==turfColors.end()?0:image->second.pixels[0][2]);notedColor=true;}
+                         const float windPhase=float(localRoot[axisA])*modelScale*0.7f+float(localRoot[axisB])*modelScale*0.43f;
+                         pending.push_back({distance,root,localRoot,color,fade,windPhase,h,key,contextIndex});
++                    
++                        }
+                     }
+                 }
+             }
+-            std::sort(pending.begin(),pending.end(),[](const Pending& a,const Pending& b){return a.distance==b.distance?a.key<b.key:a.distance<b.distance;});
++            const auto closer=[](const Pending& a,const Pending& b){return a.distance==b.distance?a.key<b.key:a.distance<b.distance;};
++            const size_t candidates=tuftBudget+leafBudget+moteBudget;
++            if(pending.size()>candidates){std::nth_element(pending.begin(),pending.begin()+candidates,pending.end(),closer);pending.resize(candidates);}
++            std::sort(pending.begin(),pending.end(),closer);
+             const size_t remaining=tuftBudget>tufts?tuftBudget-tufts:0;
+             const float budgetRadius=pending.size()>remaining && remaining>0?pending[remaining-1].distance:30.0f;
+             for(const auto& candidate:pending) {
+@@ -487,6 +518,7 @@
+         }
+     }
+     workload.gameCallCount=callIndex;
++    terrainCpuMs=float(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuBegin).count());
+     static float lastDiagnostic=-10;
+     if(std::getenv("RAYMAN2_HD_DIAGNOSTICS") && time-lastDiagnostic>2) {
+         fprintf(stderr,"HD terrain frame: %u tufts, %u leaf clusters, %u motes, %u cells, %u cameras, %u turf calls, up=%.3f near=%.1f units=%.1f anchors=%u drift=%.8f cpu=%.3fms\n",tufts,leafClusters,motes,testedCells,camerasFound,turfCalls,maxTerrainUp,nearestTerrain,lastRenderScale,anchorChecks,maxAnchorDrift,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuBegin).count());lastDiagnostic=time;

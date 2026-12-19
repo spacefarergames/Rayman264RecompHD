@@ -330,12 +330,12 @@ class Worker:
             return {}
 
     def background_paused(self):
-        return self.is_playing() and self.budget()==1 and self.performance().get("cooldown_ms",0)>0
+        return self.is_playing() and self.performance().get("cooldown_ms",0)>0
 
     def scan(self, force=False):
         if (self.is_playing() and self.budget() == 0) or self.background_paused():
             return False
-        background=self.is_playing() and self.budget()==1
+        background=self.is_playing()
         gameplay=self.performance().get("gameplay",False)
         for meta in sorted(self.dump.glob("*.v5.frame.json")):
             base = meta.name[:-11]
@@ -407,7 +407,7 @@ class Worker:
         pending.sort(key=lambda item: (item[0].name not in cpu_images, item[0].name))
         changed = False
         # Amortize Vulkan/model startup across small batches while publishing during play.
-        batch_size = 1 if self.is_playing() and self.budget() == 1 else 16
+        batch_size = 1 if self.is_playing() else 16
         for begin in range(0, len(pending), batch_size):
             if (self.is_playing() and self.budget() == 0) or self.background_paused():
                 break
@@ -421,7 +421,7 @@ class Worker:
                     shutil.copyfile(source, inputs / source.name)
                 command = [str(self.binary), "-i", str(inputs), "-o", str(outputs),
                            "-m", str(self.models), "-n", self.model, "-s", "4", "-z", "4",
-                           "-t", "32" if self.is_playing() and self.budget() == 1 else "128", "-j", "1:1:1", "-f", "png"]
+                           "-t", "32" if self.is_playing() else "128", "-j", "1:1:1", "-f", "png"]
                 try:
                     with (self.root / "upscayl.log").open("a", encoding="utf-8") as log:
                         result = subprocess.run(command, stdout=log, stderr=log, timeout=300,
@@ -449,8 +449,10 @@ class Worker:
                     except (OSError, ValueError) as error:
                         print(f"HD: {source.name}: {error}", flush=True)
                         self.retry[key] = time.monotonic() + 60
-            if self.is_playing() and self.budget() == 1:
-                time.sleep(max(4.0,min(20.0,(time.monotonic()-batch_started)*8.0)))
+            if self.is_playing():
+                # Fast is a shorter cooldown, never a monolithic in-game burst.
+                minimum,multiplier=(4.0,8.0) if self.budget()==1 else (1.0,3.0)
+                time.sleep(max(minimum,min(20.0,(time.monotonic()-batch_started)*multiplier)))
         return changed
 
     def bundle(self):

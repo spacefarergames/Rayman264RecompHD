@@ -249,6 +249,21 @@ class PipelineTests(unittest.TestCase):
         self.worker.playing=True
         self.assertFalse(self.worker.background_paused())
 
+    def test_fast_mode_also_yields_to_frame_and_audio_pressure(self):
+        self.worker.playing=True
+        (self.root.parent / "graphics.json").write_text(json.dumps({"hd_upscale_budget":"Fast"}))
+        with patch.object(self.worker,"performance",return_value={"cooldown_ms":5000}), patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True));gpu.assert_not_called()
+
+    def test_fast_mode_uses_one_small_job_during_play(self):
+        self.worker.playing=True
+        (self.root.parent / "graphics.json").write_text(json.dumps({"hd_upscale_budget":"Fast"}))
+        (self.worker.dump / "abcdef0123456789.v5.png").write_bytes(png(2,3))
+        with patch.object(self.worker,"performance",return_value={"cooldown_ms":0}), patch("hd_textures.time.sleep"), patch("hd_textures.subprocess.run",side_effect=self.upscale) as gpu:
+            self.assertTrue(self.worker.scan(force=True));self.assertEqual(gpu.call_count,2)
+            for call in gpu.call_args_list:
+                command=call.args[0];self.assertEqual(command[command.index('-t')+1],'32')
+
     def test_launcher_cache_reads_shared_data_settings(self):
         data = self.root.parent / "managed"
         data.mkdir()

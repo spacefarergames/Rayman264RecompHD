@@ -17,3 +17,5 @@ Known limits: screen-space lighting/AO/contact shadows depend on visible depth; 
 Credits and licenses are included in THIRD-PARTY-NOTICES.txt and assets/models/ATTRIBUTION.md. The public download contains no ROM or save data.
 
 RecompLauncher data now uses `recompdata` (including saves/settings/logs) and `recompdata/cache/hd` for new captures. The previous manifest listed three alternative save roots; the actual Windows portable save folder was its first entry, which now maps to `recompdata/saves`. Nonportable preview users should restore their previous save backup manually into that folder. Standalone saves/settings stay in their existing place. Release defaults are now kept in `defaults/` and copied only when settings are missing.
+
+The HD face uses the original animated eye/mouth materials and UVs, fitted to the HD facial surfaces with proportion-scaled deformation. Both hair pieces use the source model’s repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.

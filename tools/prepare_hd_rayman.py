@@ -85,6 +85,68 @@ def capture_bindings(capture, other_captures):
     return profiles
 
 
+def closest_face_weights(query, reference, triangles):
+    """Closest point on the native eye fan in its head-local X/Z plane."""
+    best = None
+    for tri in triangles:
+        points = [(reference[i][0], reference[i][2]) for i in tri]
+        a,b,c = points
+        den = (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+        candidates = []
+        if abs(den)>1e-8:
+            u=((query[0]-a[0])*(c[1]-a[1])-(query[1]-a[1])*(c[0]-a[0]))/den
+            v=((b[0]-a[0])*(query[1]-a[1])-(b[1]-a[1])*(query[0]-a[0]))/den
+            if u>=0 and v>=0 and u+v<=1:candidates.append((0,[1-u-v,u,v]))
+        for k in range(3):
+            j=(k+1)%3;x,y=points[k];dx=points[j][0]-x;dy=points[j][1]-y
+            t=max(0,min(1,((query[0]-x)*dx+(query[1]-y)*dy)/max(dx*dx+dy*dy,1e-12)))
+            w=[0,0,0];w[k]=1-t;w[j]=t
+            candidates.append(((query[0]-x-t*dx)**2+(query[1]-y-t*dy)**2,w))
+        distance,weights=min(candidates,key=lambda x:x[0])
+        if best is None or distance<best[0]:best=distance,list(tri),weights
+    return best[1]+[best[1][-1]],best[2]+[0.0]
+
+
+def bind_native_faces(sections, reference):
+    """Original eye/mouth draws supply animated UVs, materials and deformation."""
+    for section in sections:
+        mesh=section['sourceMesh']
+        if mesh not in (3,7,11):continue
+        center_mesh=next(s for s in sections if s['sourceMesh']==mesh+1) if mesh in (7,11) else section
+        center=[sum(v['position'][k] for v in center_mesh['vertices'])/len(center_mesh['vertices']) for k in range(3)]
+        if mesh==3:
+            refs=[list(v) for v in reference[60:66]]
+            native_center=[sum(v[k] for v in refs)/6 for k in range(5)]
+            perimeter=sorted(range(6),key=lambda i:math.atan2(refs[i][2]-native_center[2],refs[i][0]-native_center[0]))
+            triangles=[(perimeter[0],perimeter[i],perimeter[i+1]) for i in range(1,5)]
+        else:
+            refs=[list(v) for v in (reference[75:84] if center[0]>0 else reference[66:75])]
+            middle=min(range(9),key=lambda i:(refs[i][3]-16)**2+(refs[i][4]-16)**2)
+            native_center=refs[middle]
+            perimeter=sorted((i for i in range(9) if i!=middle),key=lambda i:math.atan2(refs[i][2]-native_center[2],refs[i][0]-native_center[0]))
+            triangles=[(middle,perimeter[i],perimeter[(i+1)%8]) for i in range(8)]
+        low=[min(v['position'][k] for v in section['vertices']) for k in range(3)]
+        high=[max(v['position'][k] for v in section['vertices']) for k in range(3)]
+        native_low=[min(v[k] for v in refs) for k in range(3)]
+        native_high=[max(v[k] for v in refs) for k in range(3)]
+        # Scale expression deformation to the HD feature, while retaining the
+        # native feature's common translation unchanged at runtime.
+        feature_scale=[(high[k]-low[k])/max(native_high[k]-native_low[k],1e-5) for k in range(3)]
+        feature_scale[1]=(feature_scale[0]+feature_scale[2])*.5
+        section['nativeDeformationScale']=feature_scale
+        for v in section['vertices']:
+            query=[]
+            for k in (0,2):
+                delta=v['position'][k]-center[k]
+                extent=(high[k]-center[k]) if delta>=0 else (center[k]-low[k])
+                native_extent=(native_high[k]-native_center[k]) if delta>=0 else (native_center[k]-native_low[k])
+                query.append(native_center[k]+delta*native_extent/max(extent,1e-5))
+            joints,weights=closest_face_weights(query,refs,triangles)
+            v['joints']=joints;v['weights']=[round(w,8) for w in weights]
+        section['nativeReference']=refs
+        section['nativeSide']=0 if mesh==3 else (1 if center[0]>0 else -1)
+
+
 def convert_model(glb, bindings, destination):
     doc, binary = read_glb(glb)
     destination.mkdir(parents=True,exist_ok=True)
@@ -97,9 +159,11 @@ def convert_model(glb, bindings, destination):
         name = 'texture-'+str(i)+'.png'
         (destination/name).write_bytes(data)
         textures.append(name)
-    result = dict(format=1,source='SAB64 / Rayman (Rayman 2 Promo Art)',textures=textures,profiles=[])
+    result = dict(format=2,source='SAB64 / Rayman (Rayman 2 Promo Art)',textures=textures,profiles=[])
     for profile in bindings:
         ref = profile['reference']
+        mask = list(profile['uvMask'])
+        if profile['name']=='head':mask[60:]=[False]*(len(mask)-60)
         # glTF is Y-up, forward +Z; this game uses Z-up, forward -Y.
         sections, points = [], []
         for index in profile['meshes']:
@@ -132,7 +196,7 @@ def convert_model(glb, bindings, destination):
         # first stable occurrence, rather than its last material-specific copy.
         canonical = {}
         for i,v in enumerate(ref):
-            if profile['uvMask'][i]:
+            if mask[i]:
                 canonical.setdefault(tuple(v[:3]),i)
         unique = list(canonical.values())
         for section in sections:
@@ -147,7 +211,8 @@ def convert_model(glb, bindings, destination):
                 v['position'] = [round(x,6) for x in point]
                 v['joints'] = [i for d,i in nearest]
                 v['weights'] = [round(w/total,8) for w in inv]
-        result['profiles'].append(dict(name=profile['name'],reference=ref,uvMask=profile['uvMask'],sections=sections))
+        if profile['name']=='head':bind_native_faces(sections,ref)
+        result['profiles'].append(dict(name=profile['name'],reference=ref,uvMask=mask,sections=sections))
     (destination/'rayman.r2hd.json').write_text(json.dumps(result,separators=(',',':')),encoding='utf-8')
     return result
 

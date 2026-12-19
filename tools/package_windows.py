@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def package(runtime, executable, pack, output):
     if output.exists():
         raise ValueError("Use a new output folder")
+    for name in ['msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
+        if not (runtime/name).is_file():
+            raise ValueError(f"Runtime needs the official x64 app-local redistributable: {name}")
     if not (runtime / "upscayl/models/upscayl-lite-4x.bin").is_file():
         raise ValueError("Runtime is missing Upscayl Lite")
     if __import__('os').name == 'nt':
@@ -60,8 +63,11 @@ def package(runtime, executable, pack, output):
     for name in ["graphics.json", "sound.json", "general.json"]:
         if (destination/name).exists():
             (destination/name).replace(defaults/name)
+    sound = json.loads((defaults/"sound.json").read_text())
+    sound["audio_buffer"] = "Stable"
+    (defaults/"sound.json").write_text(json.dumps(sound, indent=2)+"\n")
     graphics = json.loads((defaults/"graphics.json").read_text())
-    graphics.update(hd_rayman_model=True, hd_compatibility="Auto", hd_upscale_budget="Background",
+    graphics.update(rr_option="Manual", rr_manual_value=60, hd_rayman_model=True, hd_compatibility="Auto", hd_upscale_budget="Background",
                     hd_planar_shadows=True, hd_planar_world=True, hd_planar_strength=35, hd_planar_softness=60)
     (defaults/"graphics.json").write_text(json.dumps(graphics, indent=2)+"\n")
     (destination/"Launch HD.cmd").write_text('@echo off\ncd /d "%~dp0"\n"%~dp0Rayman2Recompiled.exe" %*\n')

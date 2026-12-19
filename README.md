@@ -16,7 +16,7 @@ An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n
 
 The Windows ZIP includes **1,163 ready-to-use HD texture replacements**, enabled on first launch. No ROM is included. Supported USA revision 1.0: `.z64`, `.n64` or `.v64` (any byte order), or a ZIP with one ROM. The normalized image is 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
 
-Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. Bundled replacements are available immediately. Newly encountered textures use their originals while the background cache fills, then switch during play. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
+Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. Bundled replacements are available immediately. Newly encountered textures use their originals while the background cache fills, then switch during play. The Microsoft C++ app-local runtime is included. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
 
 ## Features
 
@@ -82,3 +82,5 @@ See [upstream build guide](docs/upstream-readme.md), [runtime patches](runtime-p
 Thanks to [n64hub](https://github.com/n64hub/rayman-2-recomp), [N64Recomp](https://github.com/N64Recomp/N64Recomp), [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime), [RT64](https://github.com/rt64/rt64), [RecompFrontend](https://github.com/N64Recomp/RecompFrontend) and [Upscayl](https://github.com/upscayl/upscayl). This fork was developed with AI assistance. Upstream also documents AI-assisted development. No upstream endorsement is implied.
 
 Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). The release includes the supplied game-derived texture pack. Additional captures stay on the player's machine. [HD model attribution and CC BY 4.0 license](assets/models/ATTRIBUTION.md).
+
+The HD face uses the original animated eye/mouth materials and UVs, fitted to the HD facial surfaces with proportion-scaled deformation. Both hair pieces use the source model’s repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.
