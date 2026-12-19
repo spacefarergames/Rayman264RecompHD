@@ -105,6 +105,21 @@ class NativeModelBindingTests(unittest.TestCase):
                     expected=17+.35*scale*sum(w*(reference[j][k]-center) for j,w in zip(vertex['joints'],vertex['weights']))
                     self.assertAlmostEqual(offset,expected,places=4)
 
+    def test_mouth_interior_keeps_its_own_cavity_teeth_and_tongue_atlas(self):
+        from hd_textures import read_png_rgba
+        head=next(p for p in self.model['profiles'] if p['name']=='head')
+        mouth=next(s for s in head['sections'] if s['sourceMesh']==3)
+        self.assertEqual(mouth['sourceMeshes'],[3,4,5,6])
+        self.assertFalse(any(s['sourceMesh'] in (4,5,6) for s in head['sections']))
+        width,height,pixels=read_png_rgba(ROOT/'assets/models/rayman'/self.model['textures'][mouth['texture']])
+        red=white=0
+        for v in mouth['vertices']:
+            x=int((v['uv'][0]%1)*width)%width;y=int((v['uv'][1]%1)*height)%height
+            r,g,b,a=pixels[(y*width+x)*4:(y*width+x)*4+4]
+            red+=r>35 and r>g*1.5 and r>b*1.3
+            white+=min(r,g,b)>170
+        self.assertGreater(red,10);self.assertGreater(white,10)
+
     def test_repeating_hair_uvs_sample_matching_yellow(self):
         from hd_textures import read_png_rgba
         hair=[p for p in self.model['profiles'] if p['name'].startswith('hair_')]

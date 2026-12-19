@@ -174,3 +174,9 @@ finding that explains the game's code goes here or beside that code.
   `tools/survey.js` on the page. Start held at that check opens the Controller Pak manager (Saves), as on a console,
   where the game stands for good, its sound silent and its level never "menu", and a press every 1.5 s from the start
   of the boot met the check in about one boot of 13. The check comes 1.5-15 s into the boot, later on a busy host.
+
+### Additional actor binding
+
+NPC part matrices can interleave across actors and material-cache draws; a fixed physical matrix address offset does not identify an actor reliably. The HD adapter matches stable UV/shape probes, then associates parts with a nearby matched body in the same projection. Replacements retain their native draw order, with sprite ranges adjusted for multiple inserted materials. Globox and Razorbeard retain native facial layers where a full expression adapter is unavailable; the game remains the source of simulation and animation timing.
+
+The native Ly head/tail centers reach 4.1–5.3 torso radii from the torso center; guard parts reach 4.8. A fixed 3.5-radius association clips valid parts as poses change. The exporter records a per-character envelope from native reference matrices with an animation margin. Shared material calls preserve unmatched native triangles in a separate retained draw instead of intermittently rejecting matched parts. A hat-only Razorbeard adapter anchors on the hat signature, independent of torso visibility.

@@ -757,6 +757,134 @@
       "defaults": {
         "audio_buffer": "\"Stable\""
       }
+    },
+    {
+      "id": "hd_globox_model",
+      "label": "HD Globox",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_globox_model": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_globox_model": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_globox_model": "true"
+      },
+      "help": "Use the attributed character replacement with native body-part animation; unrecognized parts retain original rendering."
+    },
+    {
+      "id": "hd_henchman_model",
+      "label": "HD Henchmen",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_henchman_model": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_henchman_model": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_henchman_model": "true"
+      },
+      "help": "Use the attributed character replacement with native body-part animation; unrecognized parts retain original rendering."
+    },
+    {
+      "id": "hd_razorbeard_model",
+      "label": "HD Razorbeard Hat",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_razorbeard_model": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_razorbeard_model": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_razorbeard_model": "true"
+      },
+      "help": "Use the attributed character replacement with native body-part animation; unrecognized parts retain original rendering."
+    },
+    {
+      "id": "hd_ly_model",
+      "label": "HD Ly the Fairy",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_ly_model": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_ly_model": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_ly_model": "true"
+      },
+      "help": "Use the attributed character replacement with native body-part animation; unrecognized parts retain original rendering."
+    },
+    {
+      "id": "hd_texture_relief",
+      "label": "Level Texture Depth",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_texture_relief",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_texture_relief": "25"
+      }
+    },
+    {
+      "id": "hd_water_motion",
+      "label": "Water Motion",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_water_motion",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_water_motion": "35"
+      }
     }
   ],
   "saves": [

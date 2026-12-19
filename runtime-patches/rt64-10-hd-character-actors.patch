@@ -1,0 +1,388 @@
+--- a/src/common/rt64_hd_actor_material.h
++++ b/src/common/rt64_hd_actor_material.h
+@@ -2,12 +2,25 @@
+ #include "shared/rt64_color_combiner.h"
+ #include "shared/rt64_render_flags.h"
+ #include <array>
++#include <vector>
+ namespace RT64 { namespace HD {
+ inline std::array<float,2> actorEyeUV(float u,float v,float width,float height) {
+     // Center the iris on the HD globe; exclude the native skin/ink border.
+     // Positive scales retain both eye tracking and the horizontal blink seam.
+     return {width*.1875f+u*.8125f,height*.0625f+v*.75f};
+ }
++// Keep native triangles belonging to unsupported parts in a shared material batch.
++// Mixed-world triangles stay native: replacing one endpoint cannot hide its peers.
++template<class Faces,class Worlds,class Replaced>
++inline std::vector<uint32_t> actorRetainedTriangles(const Faces& faces,const Worlds& worlds,uint32_t first,uint32_t count,Replaced replaced) {
++    std::vector<uint32_t> kept;
++    for(uint32_t t=0;t<count;++t) {
++        const uint32_t i=first+t*3,a=faces[i],b=faces[i+1],c=faces[i+2];
++        if(worlds[a]!=worlds[b] || worlds[a]!=worlds[c] || !replaced(worlds[a]))kept.insert(kept.end(),{a,b,c});
++    }
++    return kept;
++}
++inline float actorDeformationOffset(float delta,float common,float amount){return common+amount*(delta-common);}
+ inline uint32_t actorPngSampler() {return NATIVE_SAMPLER_WRAP_WRAP;}
+ inline interop::ColorCombiner actorMaterialCombiner(bool twoCycle=true) {
+     // RGB = TEXEL0 * SHADE; alpha = TEXEL0_ALPHA * PRIMITIVE_ALPHA.
+--- a/src/common/rt64_hd_composition.h
++++ b/src/common/rt64_hd_composition.h
+@@ -31,4 +31,13 @@
+     d.lightIndices.reserve(count);d.lightCounts.reserve(count);d.lookAtIndices.reserve(count);
+     d.posTransformed.reserve(count);d.posScreen.reserve(count);
+ }
++template<class Sprites,class Insertions>
++inline void remapInsertedActorSprites(Sprites& sprites,uint32_t fb,uint32_t projection,const Insertions& insertions) {
++    for(auto& sprite:sprites)if(sprite.fbPairIndex==fb && sprite.projIndex==projection) {
++        const uint32_t begin=sprite.callIndex,end=begin+sprite.callCount;
++        uint32_t shift=0,inside=0;
++        for(const auto& item:insertions){if(item.first<begin)shift+=uint32_t(item.second.size());else if(item.first<end)inside+=uint32_t(item.second.size());}
++        sprite.callIndex+=shift;sprite.callCount+=inside;
++    }
++}
+ } }
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -12,7 +12,7 @@
+ inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{80};
+ inline std::atomic<unsigned> compatibilityMode{0};
+ inline std::atomic<float> terrainCpuMs{0},actorCpuMs{0};
+-inline std::atomic<bool> raymanModel{true};
++inline std::atomic<bool> raymanModel{true},globoxModel{true},henchmanModel{true},razorbeardModel{true},lyModel{true};
+ inline std::atomic<bool> planarShadows{true},planarWorld{true};
+ inline std::atomic<float> planarStrength{.35f},planarSoftness{.6f};
+ inline std::atomic<bool> compatibilityRecommended{false},enhancedUnavailable{false};
+--- a/src/hle/rt64_framebuffer_pair.cpp
++++ b/src/hle/rt64_framebuffer_pair.cpp
+@@ -34,7 +34,7 @@
+ 
+     void FramebufferPair::reset() {
+         hdTerrainGenerated = false;
+-        hdActorGenerated = false;
++        hdActorGenerated = false;hdActorGeneratedMask = 0;
+         hdPlanarGenerated = false;
+         hdProjectionValid = false; hdWorldLighting = false; hdDepthPriority=0;
+         fastPaths = {};
+--- a/src/hle/rt64_framebuffer_pair.h
++++ b/src/hle/rt64_framebuffer_pair.h
+@@ -37,6 +37,7 @@
+ 
+         bool hdTerrainGenerated = false;
+         bool hdActorGenerated = false;
++        uint32_t hdActorGeneratedMask = 0;
+         bool hdPlanarGenerated = false;
+         bool hdProjectionValid = false, hdWorldLighting = false;
+         uint32_t hdDepthAddress = 0, hdProjectionIndex = 0, hdDepthPriority = 0;
+--- a/src/hle/rt64_hd_actor.h
++++ b/src/hle/rt64_hd_actor.h
+@@ -24,21 +24,21 @@
+ };
+ struct ActorSection { int texture=-1,sourceMesh=-1,nativeSide=0;std::array<float,3> nativeDeformationScale{1,1,1};std::vector<std::array<float,5>> nativeReference;std::array<float,4> color{1,1,1,1};std::vector<ActorVertex> vertices;std::vector<uint32_t> indices; };
+ struct ActorProfile {
+-    std::string name;
++    std::string name;bool raymanHead=false,rigid=false;uint32_t maxVertices=0;float positionTolerance=4,deformationWeight=1;int32_t matrixOffset=INT32_MAX;
+     std::vector<std::array<float,5>> reference;
+     std::vector<bool> uvMask;
+     std::vector<ActorSection> sections;
+ };
+ struct ActorImage { std::vector<uint8_t> png;unsigned width=0,height=0; };
+-struct ActorAsset { std::vector<ActorProfile> profiles;std::vector<ActorImage> images;bool loaded=false; };
+-inline ActorAsset& raymanAsset() {
+-    static ActorAsset asset=[] {
+-        ActorAsset result;
++struct ActorAsset { std::string id="rayman",anchorProfile="body";uint64_t textureBase=0x5241594844000000ULL;unsigned slot=0;float associationRadius=3.5f;std::vector<ActorProfile> profiles;std::vector<ActorImage> images;bool loaded=false; };
++inline ActorAsset loadActorAsset(const std::filesystem::path& root,const std::string& id,uint64_t textureBase,unsigned slot) {
++        ActorAsset result;result.id=id;result.textureBase=textureBase;result.slot=slot;
+         try {
+-            const std::filesystem::path root="assets/models/rayman";
+-            std::ifstream file(root/"rayman.r2hd.json");
++            std::ifstream file(root/(id=="rayman"?"rayman.r2hd.json":"model.r2hd.json"));
+             if(!file)return result;
+             json doc;file>>doc;
++            result.anchorProfile=doc.value("anchorProfile",std::string("body"));
++            result.associationRadius=std::clamp(doc.value("associationRadius",3.5f),3.5f,16.0f);
+             if(doc.at("format").get<int>()!=2||doc.at("profiles").size()>32||doc.at("textures").size()>32)throw std::runtime_error("invalid model format");
+             for(const auto& name:doc.at("textures")) {
+                 const auto path=std::filesystem::path(name.get<std::string>());
+@@ -52,10 +52,11 @@
+                 result.images.push_back(std::move(entry));
+             }
+             for(const auto& p:doc.at("profiles")) {
+-                ActorProfile profile;profile.name=p.at("name");
++                ActorProfile profile;profile.name=p.at("name");profile.raymanHead=id=="rayman" && profile.name=="head";profile.matrixOffset=p.value("matrixOffset",INT32_MAX);profile.rigid=p.value("rigid",false);profile.maxVertices=p.value("maxVertices",0U);profile.deformationWeight=std::clamp(p.value("deformationWeight",1.0f),0.0f,1.0f);
+                 profile.reference=p.at("reference").get<std::vector<std::array<float,5>>>();
+                 profile.uvMask=p.at("uvMask").get<std::vector<bool>>();
+                 if(profile.reference.size()<4||profile.reference.size()>512||profile.uvMask.size()!=profile.reference.size())throw std::runtime_error("invalid native cage");
++                for(const auto& vertex:profile.reference)for(int k=0;k<3;++k)profile.positionTolerance=std::max(profile.positionTolerance,std::abs(vertex[k])*.02f);
+                 for(const auto& s:p.at("sections")) {
+                     ActorSection section;section.texture=s.at("texture");
+                     section.nativeDeformationScale=s.value("nativeDeformationScale",std::array<float,3>{1,1,1});for(float scale:section.nativeDeformationScale)if(!std::isfinite(scale)||scale<=0||scale>20)throw std::runtime_error("invalid face scale");section.sourceMesh=s.value("sourceMesh",-1);section.nativeSide=s.value("nativeSide",0);section.nativeReference=s.value("nativeReference",std::vector<std::array<float,5>>{});
+@@ -81,19 +82,24 @@
+                 result.profiles.push_back(std::move(profile));
+             }
+             result.loaded=!result.profiles.empty();
+-            fprintf(stderr,"HD Rayman: loaded %zu native deformation profiles\n",result.profiles.size());
+-        }catch(const std::exception& e){fprintf(stderr,"HD Rayman: original model retained (%s)\n",e.what());result=ActorAsset{};}
+-        return result;
+-    }();
+-    return asset;
+-}
++            fprintf(stderr,"HD actor %s: loaded %zu native deformation profiles\n",id.c_str(),result.profiles.size());
++        }catch(const std::exception& e){fprintf(stderr,"HD actor %s: original model retained (%s)\n",id.c_str(),e.what());result=ActorAsset{};}
++        result.id=id;result.textureBase=textureBase;result.slot=slot;return result;
++}
++inline ActorAsset& raymanAsset(){static auto asset=loadActorAsset("assets/models/rayman","rayman",0x5241594844000000ULL,0);return asset;}
++inline ActorAsset& globoxAsset(){static auto asset=loadActorAsset("assets/models/globox","globox",0x4844414354000100ULL,1);return asset;}
++inline ActorAsset& henchmanAsset(){static auto asset=loadActorAsset("assets/models/henchman","henchman",0x4844414354000200ULL,2);return asset;}
++inline ActorAsset& razorbeardAsset(){static auto asset=loadActorAsset("assets/models/razorbeard","razorbeard",0x4844414354000300ULL,3);return asset;}
++inline ActorAsset& lyAsset(){static auto asset=loadActorAsset("assets/models/ly","ly",0x4844414354000400ULL,4);return asset;}
++
+ 
+ inline bool actorProfileMatches(const ActorProfile& p,const std::vector<uint32_t>& vertices,const DrawData& d) {
+-    if(p.name=="head"){if(vertices.size()<60 || vertices.size()>128)return false;}
+-    else if(vertices.size()!=p.reference.size())return false;
++    if(p.raymanHead){if(vertices.size()<60 || vertices.size()>128)return false;}
++    else if(vertices.size()<p.reference.size() || vertices.size()>std::max<size_t>(p.reference.size(),p.maxVertices))return false;
+     unsigned probes=0;
+     for(size_t i=0;i<std::min(vertices.size(),p.reference.size());++i)if(p.uvMask[i]) {
+         ++probes;const auto v=vertices[i];
++        if(p.rigid)for(int k=0;k<3;++k)if(std::abs(d.posFloats[v*3+k]-p.reference[i][k])>p.positionTolerance)return false;
+         for(int k=0;k<2;++k)if(std::abs(d.tcFloats[v*2+k]-p.reference[i][3+k])>0.015f)return false;
+     }
+     return probes>=4;
+@@ -188,7 +194,7 @@
+         desc.rdpParams.primColor.w=d.normColBytes[anchor*4+3]/255.0f*(actorUsesPrimitiveAlpha(source.colorCombiner,source.otherMode)?std::clamp(float(source.rdpParams.primColor.w),0.0f,1.0f):1.0f);
+         const auto& im=asset.images[section.texture];
+         DrawCallTile tile{};tile.valid=true;tile.hdModel=true;tile.sampleWidth=tile.lineWidth=im.width;tile.sampleHeight=im.height;
+-        tile.tmemHashOrID=0x5241594844000000ULL+section.texture;tile.loadTile.fmt=G_IM_FMT_RGBA;tile.loadTile.siz=G_IM_SIZ_32b;
++        tile.tmemHashOrID=asset.textureBase+section.texture;tile.loadTile.fmt=G_IM_FMT_RGBA;tile.loadTile.siz=G_IM_SIZ_32b;
+         tile.minTexcoord={0,0};tile.maxTexcoord={int(im.width),int(im.height)};
+         desc.tileIndex=uint32_t(d.callTiles.size());desc.tileCount=1;desc.textureOn=1;d.callTiles.push_back(tile);
+         interop::RDPTile rdp{};rdp.fmt=G_IM_FMT_RGBA;rdp.siz=G_IM_SIZ_32b;rdp.shifts=rdp.shiftt=1;
+@@ -207,21 +213,20 @@
+     return true;
+ }
+ 
+-inline void replaceRaymanModel(Workload& workload,TextureCache& cache,uint32_t nativeCount,bool debugPositions) {
+-    const auto cpuBegin=std::chrono::steady_clock::now();actorCpuMs=0;
++inline void replaceActorModel(Workload& workload,TextureCache& cache,uint32_t nativeCount,bool debugPositions,ActorAsset& asset) {
++    const auto cpuBegin=std::chrono::steady_clock::now();
+     // Loading occurs during the first (menu) workload. Missing or invalid assets
+     // leave every native draw intact. No game memory, animation clock or AI changes.
+-    auto& asset=raymanAsset();
+-    if(!raymanModel.load()||!asset.loaded)return;
+-    static std::unordered_map<TextureCache*,std::array<uint64_t,32>> queued;
+-    auto& requested=queued[&cache];
++    if(!asset.loaded)return;
++    static std::map<std::pair<TextureCache*,uint64_t>,std::array<uint64_t,32>> queued;
++    auto& requested=queued[{&cache,asset.textureBase}];
+     std::array<bool,32> ready{};
+     std::array<bool,32> needed{};
+     for(const auto& profile:asset.profiles)for(const auto& section:profile.sections)
+-        if(section.texture>=0 && section.nativeReference.empty() && !(profile.name=="head" && section.sourceMesh>=3 && section.sourceMesh<=14))needed[section.texture]=true;
++        if(section.texture>=0 && section.nativeReference.empty() && !(profile.raymanHead && section.sourceMesh>=3 && section.sourceMesh<=14))needed[section.texture]=true;
+     for(size_t i=0;i<asset.images.size();++i) {
+         if(!needed[i])continue;
+-        const uint64_t hash=0x5241594844000000ULL+i;
++        const uint64_t hash=asset.textureBase+i;
+         uint32_t index=0;ready[i]=cache.useTexture(hash,workload.submissionFrame,index);
+         if(!ready[i]&&(!requested[i]||workload.submissionFrame>requested[i]+120)) {
+             const auto& im=asset.images[i];
+@@ -233,21 +238,44 @@
+     std::unordered_map<uint16_t,std::vector<uint32_t>> worldVertices;
+     for(uint32_t i=uint32_t(workload.drawRanges.posFloats.first/3);i<nativeCount;++i)worldVertices[d.worldIndices[i]].push_back(i);
+     std::unordered_map<uint16_t,const ActorProfile*> matched;
+-    bool haveBody=false;
+-    for(const auto& group:worldVertices)for(const auto& p:asset.profiles)if(actorProfileMatches(p,group.second,d)) {
++    struct Anchor {hlslpp::float3 center;float radius;uint16_t transform;};
++    std::vector<Anchor> anchors;
++    for(const auto& group:worldVertices)for(const auto& p:asset.profiles)if(p.name==asset.anchorProfile && actorProfileMatches(p,group.second,d)) {
++        hlslpp::float3 center(0,0,0);std::vector<hlslpp::float3> positions;
++        for(auto index:group.second) {
++            const auto position=hlslpp::mul(hlslpp::float4(d.posFloats[index*3],d.posFloats[index*3+1],d.posFloats[index*3+2],1),d.worldTransforms[group.first]).xyz;
++            center+=position;positions.push_back(position);
++        }
++        center/=float(positions.size());float radius=0;
++        for(auto position:positions){const auto delta=position-center;radius=std::max(radius,std::sqrt(float(hlslpp::dot(delta,delta))));}
++        anchors.push_back({center,std::max(radius*asset.associationRadius,1.0f),d.viewProjIndices[group.second[0]]});break;
++    }
++    if(anchors.empty())return;
++    const auto belongs=[&](uint16_t world,const ActorProfile& p) {
++        if(asset.slot==0)return true;
++        const auto& vertices=worldVertices.at(world);const auto index=vertices[0];
++        hlslpp::float3 center(0,0,0);
++        for(auto i:vertices)center+=hlslpp::mul(hlslpp::float4(d.posFloats[i*3],d.posFloats[i*3+1],d.posFloats[i*3+2],1),d.worldTransforms[world]).xyz;
++        center/=float(vertices.size());
++        for(const auto& body:anchors)if(body.transform==d.viewProjIndices[index]){const auto delta=center-body.center;if(float(hlslpp::dot(delta,delta))<=body.radius*body.radius)return true;}
++        return false;
++    };
++    bool haveBody=!anchors.empty();
++    for(const auto& group:worldVertices)for(const auto& p:asset.profiles)if(!p.sections.empty() && actorProfileMatches(p,group.second,d) && belongs(group.first,p)) {
+         bool texturesReady=true;
+         for(const auto& s:p.sections)if(s.texture>=0 && needed[s.texture] && !ready[s.texture])texturesReady=false;
+         if(texturesReady){matched[group.first]=&p;if(p.name=="body")haveBody=true;}
+         break;
+     }
+-    // A character instance must include the distinctive Rayman body mesh. A
+-    // matching generic material on an unrelated actor cannot trigger replacement.
++    // Require the asset's distinctive anchor signature before replacing parts.
++    // A hat-only adapter uses its hat rather than depending on a visible torso.
+     if(!haveBody)return;
+     // Preserve shared calls in full. If a native call mixes this actor with an
+     // unrelated object, keep its original parts rather than hiding either one.
+     bool pruned;
+     do {
+-        pruned=false;size_t face=workload.drawRanges.faceIndices.first;
++        pruned=false;
++        if(asset.slot!=0)break;size_t face=workload.drawRanges.faceIndices.first;
+         for(uint32_t fi=0;fi<workload.fbPairCount;++fi)for(uint32_t pi=0;pi<workload.fbPairs[fi].projectionCount;++pi) {
+             const auto& projection=workload.fbPairs[fi].projections[pi];
+             for(uint32_t ci=0;ci<projection.gameCallCount;++ci) {
+@@ -265,17 +293,17 @@
+         }
+     }while(pruned);
+     uint32_t extra=0;
+-    for(auto& entry:matched)for(auto& section:entry.second->sections)if(!(entry.second->name=="head" && section.sourceMesh>=4 && section.sourceMesh<=14 && section.nativeReference.empty()))extra+=uint32_t(section.vertices.size());
++    for(auto& entry:matched)for(auto& section:entry.second->sections)if(!(entry.second->raymanHead && section.sourceMesh>=4 && section.sourceMesh<=14 && section.nativeReference.empty()))extra+=uint32_t(section.vertices.size());
+     reserveHDVertices(d,d.vertexCount()+extra);
+     uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),parts=0;
+     for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
+         auto& pair=workload.fbPairs[fi];
+-        const bool already=pair.hdActorGenerated;pair.hdActorGenerated=true;
++        const uint32_t actorBit=1U<<asset.slot;const bool already=(pair.hdActorGeneratedMask&actorBit)!=0;pair.hdActorGeneratedMask|=actorBit;
+         std::unordered_set<uint16_t> emitted;
+         for(uint32_t pi=0;pi<pair.projectionCount;++pi) {
+             auto& projection=pair.projections[pi];
+             const auto nativeCalls=projection.gameCallCount;
+-            std::map<uint32_t,uint32_t> faceInsertions;
++            std::map<uint32_t,std::vector<uint32_t>> actorInsertions;
+             for(uint32_t ci=0;ci<nativeCalls;++ci) {
+                 const auto source=projection.gameCalls[ci].callDesc;
+                 if(source.hdGenerated||!projection.usesViewport())continue;
+@@ -284,7 +312,7 @@
+                 if(source.triangleCount && first+source.triangleCount*3<=d.faceIndices.size()) {
+                     const auto world=d.worldIndices[d.faceIndices[first]];
+                     auto found=matched.find(world);
+-                    if(found!=matched.end() && found->second->name=="head" && source.triangleCount<=16) {
++                    if(found!=matched.end() && found->second->raymanHead && source.triangleCount<=16) {
+                         std::vector<uint32_t> actual;bool mixed=false;
+                         for(uint32_t k=0;k<source.triangleCount*3;++k){auto id=d.faceIndices[first+k];mixed|=d.worldIndices[id]!=world;actual.push_back(id);}
+                         std::sort(actual.begin(),actual.end());actual.erase(std::unique(actual.begin(),actual.end()),actual.end());
+@@ -295,12 +323,23 @@
+                             GameCall face;
+                             if(emitNativeFace(workload,*found->second,section,worldVertices[world],actual,source,debugPositions,asset,face)) {
+                                 const uint32_t inserted=projection.gameCallCount;projection.addGameCall(face);++pair.gameCallCount;
+-                                projection.gameCalls[ci].callDesc.hdHiddenNative=true;faceInsertions[ci]=inserted;
++                                projection.gameCalls[ci].callDesc.hdHiddenNative=true;actorInsertions[ci].push_back(inserted);
+                             }
+                             break;
+                         }
+                         // Preserve an unrecognized native facial draw in full.
+                         continue;
++                    }
++                }
++                if(asset.slot!=0 && source.triangleCount && first+source.triangleCount*3<=d.faceIndices.size()) {
++                    const auto kept=actorRetainedTriangles(d.faceIndices,d.worldIndices,first,source.triangleCount,[&](uint16_t world){return matched.count(world)!=0;});
++                    if(!kept.empty() && kept.size()<source.triangleCount*3) {
++                        GameCall retained=projection.gameCalls[ci];auto& desc=retained.callDesc;
++                        desc.hdGenerated=true;desc.hdHiddenNative=false;desc.loadCount=0;
++                        desc.triangleCount=uint32_t(kept.size()/3);
++                        retained.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
++                        d.faceIndices.insert(d.faceIndices.end(),kept.begin(),kept.end());
++                        const uint32_t inserted=projection.gameCallCount;projection.addGameCall(retained);++pair.gameCallCount;actorInsertions[ci].push_back(inserted);
+                     }
+                 }
+                 for(uint32_t tr=0;tr<source.triangleCount;++tr) {
+@@ -313,10 +352,18 @@
+                     if(emitted.insert(world).second) {
+                         const auto& p=*match->second;const auto& native=worldVertices[world];
+                         const uint32_t anchor=native[0];const uint16_t transform=d.viewProjIndices[anchor];
++                        std::array<float,3> common{};unsigned commonCount=0;
++                        if(p.deformationWeight<1) {
++                            for(size_t i=0;i<std::min(native.size(),p.reference.size());++i)if(p.uvMask[i]) {
++                                for(int k=0;k<3;++k)common[k]+=d.posFloats[native[i]*3+k]-p.reference[i][k];
++                                ++commonCount;
++                            }
++                            if(commonCount)for(auto& value:common)value/=float(commonCount);
++                        }
+                         for(const auto& section:p.sections) {
+-                            if(p.name=="head" && section.sourceMesh>=3 && section.sourceMesh<=14)continue;
++                            if(p.raymanHead && section.sourceMesh>=3 && section.sourceMesh<=14)continue;
+                             float opacity=section.color[3];
+-                            const bool lid=p.name=="head"&&(section.sourceMesh==9||section.sourceMesh==10||section.sourceMesh==13||section.sourceMesh==14);
++                            const bool lid=p.raymanHead&&(section.sourceMesh==9||section.sourceMesh==10||section.sourceMesh==13||section.sourceMesh==14);
+                             if(lid)opacity=nativeEyelidClosure(p,native,d,section.sourceMesh==9||section.sourceMesh==10);
+                             // The source rig hides its alternate eyelid/copter
+                             // surfaces with material alpha. Drawing those opaque
+@@ -326,7 +373,7 @@
+                             const bool nativeLighting=d.lightCounts[anchor] && !std::getenv("RAYMAN2_MODEL_UNLIT");
+                             for(const auto& v:section.vertices) {
+                                 std::array<float,3> position=v.position;
+-                                for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k]);
++                                for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*actorDeformationOffset(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k],common[k],p.deformationWeight);
+                                 d.posFloats.insert(d.posFloats.end(),position.begin(),position.end());d.velFloats.insert(d.velFloats.end(),{0,0,0});
+                                 float width=1,height=1;
+                                 if(section.texture>=0){width=float(asset.images[section.texture].width);height=float(asset.images[section.texture].height);}
+@@ -370,7 +417,7 @@
+                             if(section.texture>=0) {
+                                 const auto& im=asset.images[section.texture];
+                                 DrawCallTile tile{};tile.valid=true;tile.hdModel=true;tile.sampleWidth=tile.lineWidth=im.width;tile.sampleHeight=im.height;
+-                                tile.tmemHashOrID=0x5241594844000000ULL+section.texture;tile.loadTile.fmt=G_IM_FMT_RGBA;tile.loadTile.siz=G_IM_SIZ_32b;
++                                tile.tmemHashOrID=asset.textureBase+section.texture;tile.loadTile.fmt=G_IM_FMT_RGBA;tile.loadTile.siz=G_IM_SIZ_32b;
+                                 tile.minTexcoord={0,0};tile.maxTexcoord={int(im.width),int(im.height)};
+                                 desc.tileIndex=uint32_t(d.callTiles.size());desc.tileCount=1;desc.textureOn=1;
+                                 d.callTiles.push_back(tile);
+@@ -380,7 +427,7 @@
+                             }else{desc.tileCount=0;desc.textureOn=0;desc.colorCombiner.L=0x00ffffff;desc.colorCombiner.H=0xfffe793c;}
+                             call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
+                             for(auto i:section.indices)d.faceIndices.push_back(start+i);
+-                            projection.addGameCall(call);++pair.gameCallCount;
++                            const uint32_t inserted=projection.gameCallCount;projection.addGameCall(call);++pair.gameCallCount;actorInsertions[ci].push_back(inserted);
+                         }
+                         ++parts;
+                     }
+@@ -390,18 +437,13 @@
+                     projection.gameCalls[ci].callDesc.hdHiddenNative=true;
+                 }
+             }
+-            if(!faceInsertions.empty()) {
+-                // Sprite ranges use projection-local call indices. Include the
+-                // inserted facial draw when it belongs to a sprite's range.
+-                for(auto& sprite:workload.spriteCommands)if(sprite.fbPairIndex==fi && sprite.projIndex==pi) {
+-                    const uint32_t begin=sprite.callIndex,end=begin+sprite.callCount;
+-                    uint32_t shift=0,inside=0;
+-                    for(const auto& insertion:faceInsertions){shift+=insertion.first<begin;inside+=insertion.first>=begin && insertion.first<end;}
+-                    sprite.callIndex+=shift;sprite.callCount+=inside;
+-                }
++            if(!actorInsertions.empty()) {
++                // Preserve overlays, blending order and the TMEM sequence by
++                // placing every replacement directly after its native source.
++                remapInsertedActorSprites(workload.spriteCommands,fi,pi,actorInsertions);
+                 auto calls=std::move(projection.gameCalls);std::vector<GameCall> ordered;ordered.reserve(calls.capacity());
+                 std::unordered_set<uint32_t> inserted;
+-                for(uint32_t i=0;i<nativeCalls;++i){ordered.push_back(std::move(calls[i]));auto next=faceInsertions.find(i);if(next!=faceInsertions.end()){ordered.push_back(std::move(calls[next->second]));inserted.insert(next->second);}}
++                for(uint32_t i=0;i<nativeCalls;++i){ordered.push_back(std::move(calls[i]));auto next=actorInsertions.find(i);if(next!=actorInsertions.end())for(auto index:next->second){ordered.push_back(std::move(calls[index]));inserted.insert(index);}}
+                 for(uint32_t i=nativeCalls;i<projection.gameCallCount;++i)if(!inserted.count(i))ordered.push_back(std::move(calls[i]));
+                 projection.gameCalls=std::move(ordered);
+             }
+@@ -433,8 +475,16 @@
+         auto& p=workload.fbPairs[fi].projections[pi];for(uint32_t ci=0;ci<p.gameCallCount;++ci)p.gameCalls[ci].callDesc.callIndex=index++;
+     }
+     workload.gameCallCount=index;
+-    actorCpuMs=float(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuBegin).count());
+-    static uint64_t last=0;
+-    if(parts&&steadyMs()>last+2000){if(std::getenv("RAYMAN2_HD_DIAGNOSTICS"))fprintf(stderr,"HD Rayman: %u animated parts replaced, native simulation retained, cpu=%.3fms\n",parts,actorCpuMs.load());last=steadyMs();}
++    actorCpuMs=actorCpuMs.load()+float(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cpuBegin).count());
++    static std::array<uint64_t,5> lastTimes{};auto& last=lastTimes[asset.slot];
++    if(parts&&steadyMs()>last+2000){if(std::getenv("RAYMAN2_HD_DIAGNOSTICS"))fprintf(stderr,"HD actor %s: %u animated parts replaced, native simulation retained, cpu=%.3fms\n",asset.id.c_str(),parts,actorCpuMs.load());last=steadyMs();}
++}
++inline void replaceRaymanModel(Workload& workload,TextureCache& cache,uint32_t nativeCount,bool debugPositions) {
++    actorCpuMs=0;
++    if(raymanModel.load())replaceActorModel(workload,cache,nativeCount,debugPositions,raymanAsset());
++    if(globoxModel.load())replaceActorModel(workload,cache,nativeCount,debugPositions,globoxAsset());
++    if(henchmanModel.load())replaceActorModel(workload,cache,nativeCount,debugPositions,henchmanAsset());
++    if(razorbeardModel.load())replaceActorModel(workload,cache,nativeCount,debugPositions,razorbeardAsset());
++    if(lyModel.load())replaceActorModel(workload,cache,nativeCount,debugPositions,lyAsset());
+ }
+ } }

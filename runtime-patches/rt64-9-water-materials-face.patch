@@ -1,0 +1,245 @@
+--- a/src/common/rt64_hd_actor_material.h
++++ b/src/common/rt64_hd_actor_material.h
+@@ -1,7 +1,13 @@
+ #pragma once
+ #include "shared/rt64_color_combiner.h"
+ #include "shared/rt64_render_flags.h"
++#include <array>
+ namespace RT64 { namespace HD {
++inline std::array<float,2> actorEyeUV(float u,float v,float width,float height) {
++    // Center the iris on the HD globe; exclude the native skin/ink border.
++    // Positive scales retain both eye tracking and the horizontal blink seam.
++    return {width*.1875f+u*.8125f,height*.0625f+v*.75f};
++}
+ inline uint32_t actorPngSampler() {return NATIVE_SAMPLER_WRAP_WRAP;}
+ inline interop::ColorCombiner actorMaterialCombiner(bool twoCycle=true) {
+     // RGB = TEXEL0 * SHADE; alpha = TEXEL0_ALPHA * PRIMITIVE_ALPHA.
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -8,6 +8,7 @@
+ #include <unordered_map>
+ namespace RT64 { namespace HD {
+ inline std::atomic<float> bloom{0.20f}, lighting{0.30f}, shadows{0.35f}, ao{0.30f}, waterStrength{0.35f};
++inline std::atomic<float> textureRelief{.25f},waterMotion{.35f};
+ inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{80};
+ inline std::atomic<unsigned> compatibilityMode{0};
+ inline std::atomic<float> terrainCpuMs{0},actorCpuMs{0};
+--- a/src/hle/rt64_hd_actor.h
++++ b/src/hle/rt64_hd_actor.h
+@@ -116,7 +116,7 @@
+ }
+ 
+ inline bool emitNativeFace(Workload& workload,const ActorProfile& profile,const ActorSection& section,
+-    const std::vector<uint32_t>& native,const std::vector<uint32_t>& actual,const DrawCall& source,bool debugPositions,GameCall& call) {
++    const std::vector<uint32_t>& native,const std::vector<uint32_t>& actual,const DrawCall& source,bool debugPositions,const ActorAsset& asset,GameCall& call) {
+     const auto& reference=section.nativeReference;
+     if(reference.size()!=actual.size() || reference.empty() || source.tileCount==0)return false;
+     auto& d=workload.drawData;
+@@ -155,11 +155,14 @@
+             for(int k=0;k<2;++k)uv[k]+=v.weights[j]*d.tcFloats[index*2+k];
+         }
+         if(section.nativeSide!=0) {
+-            // The N64 patch includes an outer skin strip that wraps around the
+-            // side of the protruding HD globe. Inset that edge, preserving the
+-            // vertical chart and the original horizontal blink seam.
+-            const float width=float(d.callTiles[source.tileIndex].sampleWidth);
+-            uv[0]=width*0.1875f+uv[0]*0.8125f;
++            const auto& tile=d.callTiles[source.tileIndex];
++            uv=actorEyeUV(uv[0],uv[1],float(tile.sampleWidth),float(tile.sampleHeight));
++        } else {
++            // The source mouth cavity, teeth and tongue share their HD atlas.
++            // Native UVs belong to the low-poly lip patch, not the cavity wall.
++            const auto& image=asset.images[section.texture];
++            uv={v.uv[0]*image.width,v.uv[1]*image.height};
++            if(!lit)color[0]=color[1]=color[2]=255;
+         }
+         d.posFloats.insert(d.posFloats.end(),position.begin(),position.end());d.velFloats.insert(d.velFloats.end(),{0,0,0});
+         d.tcFloats.insert(d.tcFloats.end(),uv.begin(),uv.end());d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
+@@ -176,6 +179,22 @@
+     desc.minWorldMatrix=desc.maxWorldMatrix=world;desc.coverPossible=desc.coversViewport=false;desc.extendedFlags={};desc.extendedType=DrawExtendedType::None;
+     // Retain the original material, animated UVs, TLUT, fog and opacity. This call
+     // is placed directly after the source draw, before another TMEM load can run.
++    if(section.nativeSide==0) {
++        const bool twoCycle=source.otherMode.cycleType()==G_CYC_2CYCLE;
++        desc.colorCombiner=actorMaterialCombiner(twoCycle);
++        desc.otherMode.H=(twoCycle?G_CYC_2CYCLE:G_CYC_1CYCLE)|G_TP_PERSP|G_TF_BILERP|G_CD_DISABLE|G_AD_DISABLE;
++        desc.otherMode.L=(source.otherMode.L&~(3U|ALPHA_CVG_SEL|CVG_X_ALPHA))|G_AC_THRESHOLD;
++        desc.rdpParams.blendColor.w=.025f;
++        desc.rdpParams.primColor.w=d.normColBytes[anchor*4+3]/255.0f*(actorUsesPrimitiveAlpha(source.colorCombiner,source.otherMode)?std::clamp(float(source.rdpParams.primColor.w),0.0f,1.0f):1.0f);
++        const auto& im=asset.images[section.texture];
++        DrawCallTile tile{};tile.valid=true;tile.hdModel=true;tile.sampleWidth=tile.lineWidth=im.width;tile.sampleHeight=im.height;
++        tile.tmemHashOrID=0x5241594844000000ULL+section.texture;tile.loadTile.fmt=G_IM_FMT_RGBA;tile.loadTile.siz=G_IM_SIZ_32b;
++        tile.minTexcoord={0,0};tile.maxTexcoord={int(im.width),int(im.height)};
++        desc.tileIndex=uint32_t(d.callTiles.size());desc.tileCount=1;desc.textureOn=1;d.callTiles.push_back(tile);
++        interop::RDPTile rdp{};rdp.fmt=G_IM_FMT_RGBA;rdp.siz=G_IM_SIZ_32b;rdp.shifts=rdp.shiftt=1;
++        rdp.lrs=float(im.width-1);rdp.lrt=float(im.height-1);rdp.cms=rdp.cmt=G_TX_WRAP;rdp.masks=int(im.width);rdp.maskt=int(im.height);rdp.nativeSampler=actorPngSampler();
++        d.rdpTiles.push_back(rdp);d.gpuTiles.emplace_back();
++    }
+     call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
+     for(auto index:section.indices)d.faceIndices.push_back(start+index);
+     if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
+@@ -274,7 +293,7 @@
+                         if(!mixed)for(const auto& section:found->second->sections) {
+                             if(section.nativeReference.empty() || section.nativeReference.size()!=actual.size() || section.nativeSide!=nativeSide)continue;
+                             GameCall face;
+-                            if(emitNativeFace(workload,*found->second,section,worldVertices[world],actual,source,debugPositions,face)) {
++                            if(emitNativeFace(workload,*found->second,section,worldVertices[world],actual,source,debugPositions,asset,face)) {
+                                 const uint32_t inserted=projection.gameCallCount;projection.addGameCall(face);++pair.gameCallCount;
+                                 projection.gameCalls[ci].callDesc.hdHiddenNative=true;faceInsertions[ci]=inserted;
+                             }
+--- a/src/hle/rt64_hd_model_research.h
++++ b/src/hle/rt64_hd_model_research.h
+@@ -24,6 +24,11 @@
+     for(size_t i=0;i<d.vertexCount();++i) {
+         fprintf(f,"v %zu %u %.9g %.9g %.9g %u %u %u %u %.9g %.9g\n",i,d.worldIndices[i],d.posFloats[i*3],d.posFloats[i*3+1],d.posFloats[i*3+2],d.normColBytes[i*4],d.normColBytes[i*4+1],d.normColBytes[i*4+2],d.normColBytes[i*4+3],d.tcFloats[i*2],d.tcFloats[i*2+1]);
+     }
++    for(size_t i=0;i<d.vertexCount();++i) {
++        const auto clip=hlslpp::mul(hlslpp::mul(hlslpp::float4(d.posFloats[i*3],d.posFloats[i*3+1],d.posFloats[i*3+2],1),d.worldTransforms[d.worldIndices[i]]),d.viewProjTransforms[d.viewProjIndices[i]]);
++        const float divisor=std::abs(float(clip.w))<1e-6f?1e-6f:float(clip.w);
++        fprintf(f,"s %zu %u %.9g %.9g %.9g\n",i,d.viewProjIndices[i],float(clip.x)/divisor,float(clip.y)/divisor,float(clip.z)/divisor);
++    }
+     size_t cursor=w.drawRanges.faceIndices.first;
+     for(unsigned fi=0;fi<w.fbPairCount;++fi)for(unsigned pi=0;pi<w.fbPairs[fi].projectionCount;++pi) {
+         const auto& p=w.fbPairs[fi].projections[pi];
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -1330,6 +1330,8 @@
+         HD::generatePlanarShadows(workload,hdActorNativeCount,ext.userConfig->developerMode);
+         HD::captureModelResearch(workload);
+ 
++        std::vector<uint32_t> hdNativeWorldSizes(workload.drawData.worldTransforms.size(),0);
++        for(uint32_t i=uint32_t(workload.drawRanges.posFloats.first/3);i<hdActorNativeCount;++i)++hdNativeWorldSizes[workload.drawData.worldIndices[i]];
+         // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
+         const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
+         const bool scaleLOD = ext.enhancementConfig->textureLOD.scale;
+@@ -1526,7 +1528,7 @@
+                         if(!notedWater && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {fprintf(stderr,"HD: reviewed water ripples/environment reflection active\n");notedWater=true;}
+                         rdpParams.convertKPad[0]=0x57415452;
+                         rdpParams.convertKPad[1]=int(HD::waterStrength.load()*1000);
+-                        rdpParams.keyCenterPad=HD::seconds();
++                        rdpParams.keyCenterPad=HD::seconds()*(HD::waterMotion.load()*2.0f);
+                         hlslpp::float3 positions[3];
+                         for(int k=0;k<3;++k) {
+                             auto idx=workload.drawData.faceIndices[meshDesc.faceIndicesStart+k];
+@@ -1536,6 +1538,14 @@
+                         auto normal=hlslpp::cross(positions[1]-positions[0],positions[2]-positions[0]);
+                         auto eye=-(positions[0]+positions[1]+positions[2])/3.0f;
+                         rdpParams.keyScalePad=std::clamp(std::abs(float(hlslpp::dot(normal,eye)))/std::max(1e-6f,std::sqrt(float(hlslpp::dot(normal,normal)*hlslpp::dot(eye,eye)))),0.0f,1.0f);
++                    }
++                    else if(HD::textureRelief.load()>0 && proj.type==Projection::Type::Perspective && !callDesc.hdGenerated && !callDesc.hdHiddenNative && callDesc.triangleCount>0 && callDesc.tileCount>0 && callDesc.otherMode.zUpd() && !callDesc.otherMode.forceBlend()) {
++                        bool safe=true;for(uint32_t ti=0;ti<callDesc.tileCount;++ti)safe&=!workload.drawData.callTiles[callDesc.tileIndex+ti].tileCopyUsed;
++                        const auto vertex=workload.drawData.faceIndices[meshDesc.faceIndicesStart];
++                        const auto world=workload.drawData.worldIndices[vertex];
++                        if(safe && hdNativeWorldSizes[world]>=256) {
++                            rdpParams.convertKPad[0]=0x524c4631;rdpParams.convertKPad[1]=int(HD::textureRelief.load()*1000);
++                        }
+                     }
+                     if ((callDesc.otherMode.alphaCompare() == G_AC_THRESHOLD) && callDesc.otherMode.alphaCvgSel() &&
+                         !callDesc.otherMode.cvgXAlpha())
+--- /dev/null
++++ b/src/shaders/HDMaterials.hlsli
+@@ -0,0 +1,34 @@
++// Bounded raster-only material detail. Original opacity/coverage and fog stay native.
++float3 HDWaterWaves(float2 uv,float time) {
++    float2 p=uv/32.0f;
++    float a=dot(p,float2(1.7f,1.1f))*6.2831853f+time*.48f;
++    float b=dot(p,float2(-1.1f,2.3f))*6.2831853f-time*.31f;
++    float c=dot(p,float2(3.8f,-2.4f))*6.2831853f+time*.67f;
++    float height=sin(a)*.48f+sin(b)*.33f+sin(c)*.12f;
++    float2 slope=cos(a)*float2(1.7f,1.1f)*.14f+cos(b)*float2(-1.1f,2.3f)*.09f+cos(c)*float2(3.8f,-2.4f)*.025f;
++    return float3(height,slope);
++}
++float3 HDWaterColor(float3 original,float3 waves,float facing,float strength) {
++    float3 n=normalize(float3(-waves.yz,1));
++    float view=saturate(facing+dot(waves.yz,float2(.12f,-.08f)));
++    float fresnel=.025f+.975f*pow(1-view,5);
++    float canopy=smoothstep(-.2f,.6f,waves.x*.25f+view);
++    float3 environment=lerp(float3(.11f,.23f,.16f),float3(.30f,.48f,.60f),canopy);
++    // Reflection is a cheap environment approximation, not an object reflection.
++    float reflection=strength*(.12f+fresnel*.70f);
++    float3 body=lerp(original,original*float3(.83f,.98f,1.04f),strength*.35f);
++    body*=1+strength*.035f*waves.x;
++    float highlight=pow(saturate(dot(n,normalize(float3(-.24f,.32f,1)))),72);
++    float crest=smoothstep(.72f,.96f,waves.x)*saturate(length(waves.yz)-.14f);
++    return lerp(body,environment,reflection)+strength*(highlight*.16f+crest*.07f)*float3(.87f,.95f,1);
++}
++float HDReliefFactor(float2 gradient,float2 dxUV,float2 dyUV,float strength) {
++    float determinant=dxUV.x*dyUV.y-dxUV.y*dyUV.x;
++    if(abs(determinant)<1e-10f)return 1;
++    float2 slope=float2(gradient.x*dyUV.y-gradient.y*dxUV.y,gradient.y*dxUV.x-gradient.x*dyUV.x)/determinant;
++    slope=clamp(slope*8.0f,-.45f,.45f);
++    float3 normal=normalize(float3(-slope,1));
++    float3 light=normalize(float3(-.45f,-.55f,.80f));
++    float fade=1-smoothstep(.6f,3.0f,max(length(dxUV),length(dyUV)));
++    return 1+strength*fade*(dot(normal,light)-light.z)*.7f;
++}
+--- a/src/shaders/RasterPS.hlsl
++++ b/src/shaders/RasterPS.hlsl
+@@ -12,6 +12,7 @@
+ #include "Library.hlsli"
+ #include "Random.hlsli"
+ #include "TextureSampler.hlsli"
++#include "HDMaterials.hlsli"
+ 
+ [[vk::push_constant]] ConstantBuffer<RasterParams> gConstants : register(b0, space0);
+ 
+@@ -187,6 +188,14 @@
+ #endif
+     }
+     
++    const int hdMaterial=instanceRDPParams[instanceIndex].convertKPad[0];
++    const float hdStrength=saturate(float(instanceRDPParams[instanceIndex].convertKPad[1]&65535)/1000.0f);
++    float3 hdWaves=0;
++    if(hdMaterial==0x57415452 && hdStrength>0) {
++        hdWaves=HDWaterWaves(vertexUV,instanceRDPParams[instanceIndex].keyCenterPad);
++        // Anchored in the original mesh's UV chart; no screen-space scrolling.
++        vertexUV+=hdWaves.yz*(hdStrength*1.4f);
++    }
+     float2 lowResUV = vertexUV;
+     if (!renderFlagUpscale2D(rp.flags)) {
+         float2 screenPos = floor(vertexPosition.xy);
+@@ -282,6 +291,11 @@
+         texVal1 = sampleTexture(otherMode, rp.flags, textureUV, ddxVertexUV, ddyVertexUV, rdpTile, gpuTile, oneCycleHardwareBug);
+     }
+ #endif
++
++    if(hdMaterial==0x524c4631 && hdStrength>0) {
++        const float height=dot(texVal0.rgb,float3(.2126f,.7152f,.0722f));
++        texVal0.rgb*=HDReliefFactor(float2(ddx(height),ddy(height)),ddxVertexUV,ddyVertexUV,hdStrength);
++    }
+ 
+     // Color combiner.
+     float4 shadeColor = vertexColor;
+@@ -303,6 +317,10 @@
+     ccInputs.K4 = (instanceRDPParams[instanceIndex].convertK[4] / 255.0f);
+     ccInputs.K5 = (instanceRDPParams[instanceIndex].convertK[5] / 255.0f);
+     colorCombiner.run(ccInputs, combinerColor, alphaCompareValue);
++    if(hdMaterial==0x57415452 && hdStrength>0) {
++        // Before blending/fog; never change transparency, coverage or depth.
++        combinerColor.rgb=HDWaterColor(combinerColor.rgb,hdWaves,instanceRDPParams[instanceIndex].keyScalePad,hdStrength);
++    }
+     
+ #if 0
+     // Alpha dither.
+--- a/src/shaders/VideoInterfacePS.hlsl
++++ b/src/shaders/VideoInterfacePS.hlsl
+@@ -135,6 +135,19 @@
+                         float distance=length(delta);
+                         ao+=saturate((dot(delta,n)-0.012f)/max(distance,0.025f))*saturate(1-distance/0.65f);
+                     }
++                    // A second, fixed ring adds crevice shading at geometry scale.
++                    // Performance/Compatibility retains the four reused near taps.
++                    if(quality>0) {
++                        const float2 diagonal[4]={float2(1,1),float2(-1,1),float2(1,-1),float2(-1,-1)};
++                        float broad=0;
++                        [unroll] for(int a=0;a<4;++a) {
++                            float2 sampleUV=uv+diagonal[a]*stepUV*2.25f;
++                            float3 delta=ViewPosition(sampleUV)-p;
++                            float distance=length(delta);
++                            broad+=saturate((dot(delta,n)-.025f)/max(distance,.05f))*saturate(1-distance/1.5f);
++                        }
++                        ao+=broad*.35f;
++                    }
+                     color.rgb*=1-aoStrength*saturate(ao*0.65f)*0.55f;
+                 }
+                 float3 light=depthMode==2?normalize(float3(-0.45f,0.30f,0.80f)):normalize(float3(-0.45f,0.65f,0.75f));

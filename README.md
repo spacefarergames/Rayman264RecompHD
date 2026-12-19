@@ -89,3 +89,7 @@ Thanks to [n64hub](https://github.com/n64hub/rayman-2-recomp), [N64Recomp](https
 Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). The release includes the supplied game-derived texture pack. Additional captures stay on the player's machine. [HD model attribution and CC BY 4.0 license](assets/models/ATTRIBUTION.md).
 
 The HD face uses the original animated eye/mouth materials and UVs, fitted to the HD facial surfaces with proportion-scaled deformation. Both hair pieces use the source model’s repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.
+
+## Unreleased material and character improvements
+
+The development build adds raster water waves and environment response, Level Texture Depth and broader AO, plus optional Globox, Henchman 800, Razorbeard and Ly adapters. Rayman’s mouth keeps the HD cavity/teeth/tongue atlas, and the eye mapping excludes the dark border. See [details and limits](docs/hd-materials-and-actors.md) and [model credits](assets/models/ATTRIBUTION.md). These changes are not in the existing 1.0.3 download.

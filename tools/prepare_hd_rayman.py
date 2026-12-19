@@ -109,6 +109,13 @@ def closest_face_weights(query, reference, triangles):
 
 def bind_native_faces(sections, reference):
     """Original eye/mouth draws supply animated UVs, materials and deformation."""
+    mouth=next(s for s in sections if s['sourceMesh']==3)
+    mouth['sourceMeshes']=[3,4,5,6]
+    for accessory in [s for s in sections if s['sourceMesh'] in (4,5,6)]:
+        offset=len(mouth['vertices'])
+        mouth['vertices'].extend(accessory['vertices'])
+        mouth['indices'].extend(offset+i for i in accessory['indices'])
+    sections[:]=[s for s in sections if s['sourceMesh'] not in (4,5,6)]
     for section in sections:
         mesh=section['sourceMesh']
         if mesh not in (3,7,11):continue

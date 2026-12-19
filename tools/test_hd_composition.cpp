@@ -1,5 +1,6 @@
 #include "common/rt64_hd_composition.h"
 #include <vector>
+#include <map>
 #include <cassert>
 #include <cstdio>
 struct Pair {std::vector<int> projections;unsigned projectionCount;};
@@ -15,6 +16,13 @@ int main() {
     RT64::HD::placeTerrainLayer(p,sprites,0,3,5);
     assert((p.projections==std::vector<int>{10,11,12,99,88,20,30}));
     assert(sprites[0].projIndex==5 && sprites[1].projIndex==6 && sprites[2].projIndex==3);
+    struct ActorSprite {unsigned fbPairIndex,projIndex,callIndex,callCount;};
+    std::vector<ActorSprite> ranges{{0,1,3,3},{0,1,0,1},{1,1,3,3}};
+    std::map<unsigned,std::vector<unsigned>> actorCalls{{1,{10,11}},{3,{12,13,14}},{6,{15}}};
+    RT64::HD::remapInsertedActorSprites(ranges,0,1,actorCalls);
+    assert(ranges[0].callIndex==5 && ranges[0].callCount==6);
+    assert(ranges[1].callIndex==0 && ranges[1].callCount==1);
+    assert(ranges[2].callIndex==3 && ranges[2].callCount==3);
     unsigned priority=0,selected=0;
     for(auto pass:std::vector<std::pair<unsigned,unsigned>>{{10,1200},{20,0},{30,24},{40,6}})
         if(RT64::HD::acceptsSceneDepth(pass.second,priority)){priority=pass.second;selected=pass.first;}

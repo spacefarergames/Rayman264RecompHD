@@ -54,3 +54,10 @@ file per submodule, `<submodule>-<n>-<what>.patch`, numbered after that submodul
 `RecompFrontend-4-recomplauncher-data.patch` honors the shared data root and loads the shipped texture pack read-only beneath generated replacements. `N64ModernRuntime-3-zipped-rom-import.patch` adds bounded single-ROM ZIP import through the existing byte-order normalization and validation.
 
 `N64ModernRuntime-4-missing-config-defaults.patch` supplies option defaults before invoking custom parsers for missing native JSON keys, allowing launcher-created partial settings.
+
+
+- `rt64-8-animated-face-performance.patch`: native Rayman eye/mouth animation surfaces, repeating model UVs, cached terrain chunks and reduced actor CPU overhead.
+- `rt64-9-water-materials-face.patch`: raster water waves/environment reflections, opaque level texture relief, broader quality-dependent AO, fitted eye UVs and the HD mouth interior atlas.
+- `rt64-10-hd-character-actors.patch`: independently toggleable NPC adapters, material namespaces, per-actor framebuffer generation masks, native-part matching and ordered replacement draws. Shared head/beard fitting lives in the preparation tool.
+
+The patch applier uses natural numeric ordering so patch 10 follows patch 9. Closed eyelid variants in the source models are omitted from neutral NPC rendering; original rendering remains the fallback for unknown parts.
