@@ -15,7 +15,9 @@ void hd_textures::start_bundled_worker(const std::filesystem::path& data_folder)
 #ifdef _WIN32
     // Report pressure from a separate low-frequency writer, never from an audio
     // callback or the render thread. The worker yields until deadlines recover.
-    const auto monitorRoot=_wgetenv(L"RAYMAN2_HD_ROOT")?std::filesystem::path(_wgetenv(L"RAYMAN2_HD_ROOT")):data_folder/L"hd";
+    const bool externalWorker=_wgetenv(L"RAYMAN2_HD_ROOT")!=nullptr;
+    const auto defaultRoot=_wgetenv(L"RECOMPLAUNCHER_DATA")?data_folder/L"cache"/L"hd":data_folder/L"hd";
+    const auto monitorRoot=_wgetenv(L"RAYMAN2_HD_ROOT")?std::filesystem::path(_wgetenv(L"RAYMAN2_HD_ROOT")):defaultRoot;
     RT64::HD::markRenderPressure(5000);
     static std::jthread monitor([monitorRoot](std::stop_token stop) {
         std::error_code ec;std::filesystem::create_directories(monitorRoot,ec);
@@ -29,7 +31,7 @@ void hd_textures::start_bundled_worker(const std::filesystem::path& data_folder)
         }
     });
     // The command-line HD launcher already owns a worker if it supplied this variable.
-    if (_wgetenv(L"RAYMAN2_HD_ROOT") != nullptr) {
+    if (externalWorker) {
         return;
     }
     std::wstring executable(32768, L'\0');
@@ -51,7 +53,7 @@ void hd_textures::start_bundled_worker(const std::filesystem::path& data_folder)
         !std::filesystem::is_regular_file(models / "upscayl-lite-4x.param", ec)) {
         return; // Development and unbundled builds don't require the HD tools.
     }
-    const auto root = std::filesystem::absolute(data_folder / "hd", ec);
+    const auto root = std::filesystem::absolute(defaultRoot, ec);
     if (ec) {
         return;
     }

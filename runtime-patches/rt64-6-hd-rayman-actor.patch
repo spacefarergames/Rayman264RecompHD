@@ -1,0 +1,563 @@
+--- /dev/null
++++ b/src/common/rt64_hd_actor_material.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include "shared/rt64_color_combiner.h"
++namespace RT64 { namespace HD {
++inline interop::ColorCombiner actorMaterialCombiner(bool twoCycle=true) {
++    // RGB = TEXEL0 * SHADE; alpha = TEXEL0_ALPHA * PRIMITIVE_ALPHA.
++    // SHADE_ALPHA belongs to the original RSP fog factor, not model opacity.
++    if(!twoCycle)return {0x00121624U,0xFF2FFFFFU};
++    // Second combine cycle passes the textured first result through; the
++    // native two-cycle blender must still evaluate fog before coverage.
++    return {(1U<<20)|(4U<<15)|(1U<<12)|(3U<<9)|(15U<<5)|31U,
++        (15U<<28)|(15U<<24)|(7U<<21)|(7U<<18)|(7U<<15)|(7U<<12)|(7U<<9)|(7U<<3)};
++}
++inline bool actorUsesPrimitiveAlpha(const interop::ColorCombiner& combiner,const interop::OtherMode& mode) {
++    const bool twoCycle=mode.cycleType()==G_CYC_2CYCLE;
++    for(unsigned cycle=twoCycle?0:1;cycle<2;++cycle)
++        for(unsigned input=0;input<4;++input)
++            if(combiner.decodeAlphaInput(input,cycle!=0)==interop::ColorCombiner::A_PRIMITIVE)return true;
++    return false;
++}
++} }
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -10,6 +10,7 @@
+ inline std::atomic<float> bloom{0.20f}, lighting{0.30f}, shadows{0.35f}, ao{0.30f}, waterStrength{0.35f};
+ inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{50};
+ inline std::atomic<unsigned> compatibilityMode{0};
++inline std::atomic<bool> raymanModel{true};
+ inline std::atomic<bool> compatibilityRecommended{false},enhancedUnavailable{false};
+ inline bool compatibilityActive(bool enhancedAvailable=true) {return chooseCompatibility(compatibilityMode.load(),compatibilityRecommended.load(),enhancedAvailable && !enhancedUnavailable.load());}
+ inline unsigned effectiveQuality() {return compatibilityActive()?0u:effectQuality.load();}
+--- a/src/hle/rt64_draw_call.h
++++ b/src/hle/rt64_draw_call.h
+@@ -71,6 +71,7 @@
+         // Global frame call index.
+         uint32_t uid;
+         bool hdGenerated = false;
++        bool hdHiddenNative = false;
+         uint32_t callIndex;
+         uint16_t minWorldMatrix;
+         uint16_t maxWorldMatrix;
+@@ -181,6 +182,7 @@
+         bool rawTMEM;
+         bool valid;
+         bool hdTurf = false;
++        bool hdModel = false;
+         bool hdLeaves = false;
+         bool hdWater = false;
+         uint64_t hdTurfHash = 0;
+@@ -193,4 +195,4 @@
+             return (minTexcoord.x <= maxTexcoord.x) && (minTexcoord.y <= maxTexcoord.y);
+         }
+     };
+-};
+\ No newline at end of file
++};
+--- a/src/hle/rt64_frame_dump.h
++++ b/src/hle/rt64_frame_dump.h
+@@ -261,8 +261,13 @@
+         // has drawn it): read back by the present's commands, and handed on at the next one's, the present that read it
+         // back waited for since then. Present thread.
+         void readback(const VIRenderer::RenderParams &p, uint64_t presentId, uint32_t index, uint32_t count) {
++            static unsigned probe=0;
++            const bool probing=probe++<3 && std::getenv("RAYMAN2_HD_DIAGNOSTICS");
++            static bool noted=false;
++            if(!noted && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {fprintf(stderr,"HD capture: format=%u size=%ux%u presented=%u texture=%p\n",unsigned(p.textureFormat),p.textureWidth,p.textureHeight,unsigned(presented),(void*)p.texture);noted=true;}
+             if (readbackFrame.width > 0) {
+                 const uint8_t *data = reinterpret_cast<const uint8_t *>(readbackBuffer->map());
++                if(probing)fprintf(stderr,"HD capture readback: width=%u mapped=%p\n",readbackFrame.width,(const void*)data);
+                 if (data != nullptr) {
+                     addFrame(readbackFrame.presentId, readbackFrame.index, readbackFrame.count, data, readbackFrame.width,
+                         readbackFrame.height, readbackFrame.rowPitch, readbackFrame.sixteenBits,readbackFrame.bgra);
+@@ -285,6 +290,7 @@
+             const float scale = float(std::max(p.downsamplingScale, 1U));
+             const uint32_t width = std::min(p.textureWidth, uint32_t(std::lround(float(fbWidth) * (presented?1.0f:float(p.resolutionScale.x)) / scale)));
+             const uint32_t height = std::min(p.textureHeight, uint32_t(std::lround(float(fbHeight) * (presented?1.0f:float(p.resolutionScale.y)) / scale)));
++            if(probing)fprintf(stderr,"HD capture region: %ux%u VI=%ux%u scale=%.3f,%.3f\n",width,height,fbWidth,fbHeight,float(p.resolutionScale.x),float(p.resolutionScale.y));
+             if ((width == 0) || (height == 0)) {
+                 return;
+             }
+--- a/src/hle/rt64_framebuffer_pair.cpp
++++ b/src/hle/rt64_framebuffer_pair.cpp
+@@ -34,6 +34,7 @@
+ 
+     void FramebufferPair::reset() {
+         hdTerrainGenerated = false;
++        hdActorGenerated = false;
+         hdProjectionValid = false; hdWorldLighting = false; hdDepthPriority=0;
+         fastPaths = {};
+         flushReason = FlushReason::None;
+@@ -156,4 +157,4 @@
+ 
+         return true;
+     }
+-};
+\ No newline at end of file
++};
+--- a/src/hle/rt64_framebuffer_pair.h
++++ b/src/hle/rt64_framebuffer_pair.h
+@@ -36,6 +36,7 @@
+         } fastPaths;
+ 
+         bool hdTerrainGenerated = false;
++        bool hdActorGenerated = false;
+         bool hdProjectionValid = false, hdWorldLighting = false;
+         uint32_t hdDepthAddress = 0, hdProjectionIndex = 0, hdDepthPriority = 0;
+         hlslpp::float4x4 hdInvProjection = hlslpp::float4x4::identity();
+@@ -91,4 +92,4 @@
+         bool isEmpty() const;
+         bool earlyPresentCandidate() const;
+     };
+-};
+\ No newline at end of file
++};
+--- /dev/null
++++ b/src/hle/rt64_hd_actor.h
+@@ -0,0 +1,294 @@
++#pragma once
++#include "rt64_workload.h"
++#include "common/rt64_hd_effects.h"
++#include "common/rt64_hd_actor_material.h"
++#include "render/rt64_texture_cache.h"
++#include "shared/rt64_f3d_defines.h"
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <array>
++#include <cmath>
++#include <unordered_map>
++#include <unordered_set>
++
++namespace RT64 { namespace HD {
++struct ActorVertex {
++    std::array<float,3> position{},normal{};
++    std::array<float,2> uv{};
++    std::array<uint16_t,4> joints{};
++    std::array<float,4> weights{};
++};
++struct ActorSection { int texture=-1,sourceMesh=-1;std::array<float,4> color{1,1,1,1};std::vector<ActorVertex> vertices;std::vector<uint32_t> indices; };
++struct ActorProfile {
++    std::string name;
++    std::vector<std::array<float,5>> reference;
++    std::vector<bool> uvMask;
++    std::vector<ActorSection> sections;
++};
++struct ActorImage { std::vector<uint8_t> png;unsigned width=0,height=0; };
++struct ActorAsset { std::vector<ActorProfile> profiles;std::vector<ActorImage> images;bool loaded=false; };
++inline ActorAsset& raymanAsset() {
++    static ActorAsset asset=[] {
++        ActorAsset result;
++        try {
++            const std::filesystem::path root="assets/models/rayman";
++            std::ifstream file(root/"rayman.r2hd.json");
++            if(!file)return result;
++            json doc;file>>doc;
++            if(doc.at("format").get<int>()!=1||doc.at("profiles").size()>32||doc.at("textures").size()>32)throw std::runtime_error("invalid model format");
++            for(const auto& name:doc.at("textures")) {
++                const auto path=std::filesystem::path(name.get<std::string>());
++                if(path.is_absolute()||path.has_parent_path())throw std::runtime_error("invalid image path");
++                std::ifstream image(root/path,std::ios::binary);
++                ActorImage entry;entry.png.assign(std::istreambuf_iterator<char>(image),{});
++                if(entry.png.size()<24||entry.png.size()>16*1024*1024||entry.png[0]!=137||entry.png[1]!='P'||entry.png[2]!='N'||entry.png[3]!='G')throw std::runtime_error("invalid model PNG");
++                auto be=[&](int offset){return(unsigned(entry.png[offset])<<24)|(unsigned(entry.png[offset+1])<<16)|(unsigned(entry.png[offset+2])<<8)|entry.png[offset+3];};
++                entry.width=be(16);entry.height=be(20);
++                if(!entry.width||!entry.height||entry.width>4096||entry.height>4096)throw std::runtime_error("invalid image dimensions");
++                result.images.push_back(std::move(entry));
++            }
++            for(const auto& p:doc.at("profiles")) {
++                ActorProfile profile;profile.name=p.at("name");
++                profile.reference=p.at("reference").get<std::vector<std::array<float,5>>>();
++                profile.uvMask=p.at("uvMask").get<std::vector<bool>>();
++                if(profile.reference.size()<4||profile.reference.size()>512||profile.uvMask.size()!=profile.reference.size())throw std::runtime_error("invalid native cage");
++                for(const auto& s:p.at("sections")) {
++                    ActorSection section;section.texture=s.at("texture");
++                    section.sourceMesh=s.value("sourceMesh",-1);section.color=s.at("color").get<std::array<float,4>>();
++                    if(section.texture<-1||section.texture>=int(result.images.size()))throw std::runtime_error("invalid material index");
++                    for(const auto& v:s.at("vertices")) {
++                        ActorVertex vertex;
++                        vertex.position=v.at("position").get<std::array<float,3>>();vertex.normal=v.at("normal").get<std::array<float,3>>();
++                        vertex.uv=v.at("uv").get<std::array<float,2>>();vertex.joints=v.at("joints").get<std::array<uint16_t,4>>();vertex.weights=v.at("weights").get<std::array<float,4>>();
++                        float sum=0;
++                        for(int k=0;k<4;++k){if(vertex.joints[k]>=profile.reference.size()||!std::isfinite(vertex.weights[k])||vertex.weights[k]<0)throw std::runtime_error("invalid deformation binding");sum+=vertex.weights[k];}
++                        if(std::abs(sum-1)>0.001f)throw std::runtime_error("unnormalized deformation weights");
++                        for(float x:vertex.position)if(!std::isfinite(x))throw std::runtime_error("invalid position");
++                        section.vertices.push_back(vertex);
++                        if(section.vertices.size()>100000)throw std::runtime_error("model vertex limit");
++                    }
++                    section.indices=s.at("indices").get<std::vector<uint32_t>>();
++                    if(section.indices.size()%3||section.indices.size()>300000)throw std::runtime_error("invalid model triangles");
++                    for(auto i:section.indices)if(i>=section.vertices.size())throw std::runtime_error("invalid model vertex index");
++                    profile.sections.push_back(std::move(section));
++                }
++                result.profiles.push_back(std::move(profile));
++            }
++            result.loaded=!result.profiles.empty();
++            fprintf(stderr,"HD Rayman: loaded %zu native deformation profiles\n",result.profiles.size());
++        }catch(const std::exception& e){fprintf(stderr,"HD Rayman: original model retained (%s)\n",e.what());result=ActorAsset{};}
++        return result;
++    }();
++    return asset;
++}
++
++inline bool actorProfileMatches(const ActorProfile& p,const std::vector<uint32_t>& vertices,const DrawData& d) {
++    if(vertices.size()!=p.reference.size())return false;
++    unsigned probes=0;
++    for(size_t i=0;i<vertices.size();++i)if(p.uvMask[i]) {
++        ++probes;const auto v=vertices[i];
++        for(int k=0;k<2;++k)if(std::abs(d.tcFloats[v*2+k]-p.reference[i][3+k])>0.015f)return false;
++    }
++    return probes>=4;
++}
++
++inline float nativeEyelidClosure(const ActorProfile& p,const std::vector<uint32_t>& native,const DrawData& d,bool left) {
++    float upper=0,lower=0,refUpper=0,refLower=0;unsigned upperCount=0,lowerCount=0;
++    for(size_t i=0;i<p.reference.size();++i) {
++        const auto& r=p.reference[i];const float side=left?r[0]:-r[0];
++        if(!p.uvMask[i]||side<2000||side>6200||r[1]<-4500||r[1]>500)continue;
++        if(r[2]>11000){upper+=d.posFloats[native[i]*3+2];refUpper+=r[2];++upperCount;}
++        else if(r[2]>7500&&r[2]<10000){lower+=d.posFloats[native[i]*3+2];refLower+=r[2];++lowerCount;}
++    }
++    if(!upperCount||!lowerCount)return 0;
++    const float referenceHeight=refUpper/upperCount-refLower/lowerCount;
++    const float height=upper/upperCount-lower/lowerCount;
++    const float compression=1-height/std::max(referenceHeight,1.0f);
++    float t=std::clamp((compression-0.12f)/0.53f,0.0f,1.0f);
++    return t*t*(3-2*t);
++}
++
++inline void replaceRaymanModel(Workload& workload,TextureCache& cache,uint32_t nativeCount,bool debugPositions) {
++    // Loading occurs during the first (menu) workload. Missing or invalid assets
++    // leave every native draw intact. No game memory, animation clock or AI changes.
++    auto& asset=raymanAsset();
++    if(!raymanModel.load()||!asset.loaded)return;
++    static std::unordered_map<TextureCache*,std::array<uint64_t,32>> queued;
++    auto& requested=queued[&cache];
++    std::array<bool,32> ready{};
++    for(size_t i=0;i<asset.images.size();++i) {
++        const uint64_t hash=0x5241594844000000ULL+i;
++        uint32_t index=0;ready[i]=cache.useTexture(hash,workload.submissionFrame,index);
++        if(!ready[i]&&(!requested[i]||workload.submissionFrame>requested[i]+120)) {
++            const auto& im=asset.images[i];
++            cache.queueGPUUploadTMEM(hash,workload.submissionFrame,im.png.data(),int(im.png.size()),im.width,im.height,0,{},false,true);
++            requested[i]=std::max<uint64_t>(1,workload.submissionFrame);
++        }
++    }
++    auto& d=workload.drawData;
++    std::unordered_map<uint16_t,std::vector<uint32_t>> worldVertices;
++    for(uint32_t i=uint32_t(workload.drawRanges.posFloats.first/3);i<nativeCount;++i)worldVertices[d.worldIndices[i]].push_back(i);
++    std::unordered_map<uint16_t,const ActorProfile*> matched;
++    bool haveBody=false;
++    for(const auto& group:worldVertices)for(const auto& p:asset.profiles)if(actorProfileMatches(p,group.second,d)) {
++        bool texturesReady=true;
++        for(const auto& s:p.sections)if(s.texture>=0&&!ready[s.texture])texturesReady=false;
++        if(texturesReady){matched[group.first]=&p;if(p.name=="body")haveBody=true;}
++        break;
++    }
++    // A character instance must include the distinctive Rayman body mesh. A
++    // matching generic material on an unrelated actor cannot trigger replacement.
++    if(!haveBody)return;
++    // Preserve shared calls in full. If a native call mixes this actor with an
++    // unrelated object, keep its original parts rather than hiding either one.
++    bool pruned;
++    do {
++        pruned=false;size_t face=workload.drawRanges.faceIndices.first;
++        for(uint32_t fi=0;fi<workload.fbPairCount;++fi)for(uint32_t pi=0;pi<workload.fbPairs[fi].projectionCount;++pi) {
++            const auto& projection=workload.fbPairs[fi].projections[pi];
++            for(uint32_t ci=0;ci<projection.gameCallCount;++ci) {
++                const auto& call=projection.gameCalls[ci].callDesc;
++                if(call.hdGenerated||!projection.usesViewport())continue;
++                std::unordered_set<uint16_t> candidates;bool mixed=false;
++                for(uint32_t tr=0;tr<call.triangleCount;++tr,face+=3) {
++                    const auto a=d.faceIndices[face],b=d.faceIndices[face+1],c=d.faceIndices[face+2];
++                    const auto world=d.worldIndices[a];
++                    if(matched.count(world)&&d.worldIndices[b]==world&&d.worldIndices[c]==world)candidates.insert(world);
++                    else mixed=true;
++                }
++                if(mixed)for(auto world:candidates)pruned|=matched.erase(world)>0;
++            }
++        }
++    }while(pruned);
++    uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),parts=0;
++    for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
++        auto& pair=workload.fbPairs[fi];
++        const bool already=pair.hdActorGenerated;pair.hdActorGenerated=true;
++        std::unordered_set<uint16_t> emitted;
++        for(uint32_t pi=0;pi<pair.projectionCount;++pi) {
++            auto& projection=pair.projections[pi];
++            const auto nativeCalls=projection.gameCallCount;
++            for(uint32_t ci=0;ci<nativeCalls;++ci) {
++                const auto source=projection.gameCalls[ci].callDesc;
++                if(source.hdGenerated||!projection.usesViewport())continue;
++                const uint32_t first=cursor;cursor+=source.triangleCount*3;
++                if(already||projection.type!=Projection::Type::Perspective)continue;
++                for(uint32_t tr=0;tr<source.triangleCount;++tr) {
++                    const uint32_t offset=first+tr*3;
++                    if(offset+2>=d.faceIndices.size())continue;
++                    const uint32_t a=d.faceIndices[offset],b=d.faceIndices[offset+1],c=d.faceIndices[offset+2];
++                    const uint16_t world=d.worldIndices[a];
++                    auto match=matched.find(world);
++                    if(match==matched.end()||d.worldIndices[b]!=world||d.worldIndices[c]!=world)continue;
++                    if(emitted.insert(world).second) {
++                        const auto& p=*match->second;const auto& native=worldVertices[world];
++                        const uint32_t anchor=native[0];const uint16_t transform=d.viewProjIndices[anchor];
++                        for(const auto& section:p.sections) {
++                            float opacity=section.color[3];
++                            const bool lid=p.name=="head"&&(section.sourceMesh==9||section.sourceMesh==10||section.sourceMesh==13||section.sourceMesh==14);
++                            if(lid)opacity=nativeEyelidClosure(p,native,d,section.sourceMesh==9||section.sourceMesh==10);
++                            // The source rig hides its alternate eyelid/copter
++                            // surfaces with material alpha. Drawing those opaque
++                            // would cover the eyes even in the neutral pose.
++                            if(opacity<=0.001f)continue;
++                            const uint32_t start=d.vertexCount();
++                            for(const auto& v:section.vertices) {
++                                std::array<float,3> position=v.position;
++                                for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k]);
++                                d.posFloats.insert(d.posFloats.end(),position.begin(),position.end());d.velFloats.insert(d.velFloats.end(),{0,0,0});
++                                float width=1,height=1;
++                                if(section.texture>=0){width=float(asset.images[section.texture].width);height=float(asset.images[section.texture].height);}
++                                d.tcFloats.insert(d.tcFloats.end(),{v.uv[0]*width,v.uv[1]*height});d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
++                                const bool nativeLighting=d.lightCounts[anchor] && !std::getenv("RAYMAN2_MODEL_UNLIT");
++                                if(nativeLighting) {
++                                    // Rayman's native light directions are prepared for
++                                    // each quantized part. Transport its animated cage
++                                    // normals too, rather than reusing bind-pose glTF
++                                    // normals in a differently scaled joint frame.
++                                    std::array<float,3> normal{};
++                                    for(int j=0;j<4;++j)for(int k=0;k<3;++k)normal[k]+=v.weights[j]*float(int8_t(d.normColBytes[native[v.joints[j]]*4+k]));
++                                    float length=std::sqrt(normal[0]*normal[0]+normal[1]*normal[1]+normal[2]*normal[2]);
++                                    for(int k=0;k<3;++k) {float n=length>0.001f?normal[k]/length:v.normal[k];d.normColBytes.push_back(uint8_t(int8_t(std::lround(std::clamp(n,-1.0f,1.0f)*127))));}
++                                }else d.normColBytes.insert(d.normColBytes.end(),{255,255,255});
++                                d.normColBytes.push_back(uint8_t(std::clamp(opacity,0.0f,1.0f)*d.normColBytes[anchor*4+3]));
++                                d.worldIndices.push_back(world);d.viewProjIndices.push_back(transform);
++                                d.fogIndices.push_back(d.fogIndices[anchor]);d.lightIndices.push_back(d.lightIndices[anchor]);d.lightCounts.push_back(nativeLighting?d.lightCounts[anchor]:0);d.lookAtIndices.push_back(0);
++                                if(debugPositions) {
++                                    auto clip=hlslpp::mul(hlslpp::mul(hlslpp::float4(position[0],position[1],position[2],1),d.worldTransforms[world]),d.viewProjTransforms[transform]);
++                                    d.posTransformed.push_back(clip);const auto& vp=d.rspViewports[transform];float w=std::abs(float(clip.w))<1e-6f?1e-6f:float(clip.w);
++                                    d.posScreen.push_back((clip.xyz/hlslpp::float3(w,-w,w))*vp.scale+vp.translate);
++                                }else{d.posTransformed.emplace_back(0,0,0,1);d.posScreen.emplace_back(0,0,0);}
++                            }
++                            GameCall call{};call.callDesc=source;auto& desc=call.callDesc;
++                            desc.hdGenerated=true;desc.hdHiddenNative=false;desc.triangleCount=uint32_t(section.indices.size()/3);desc.minWorldMatrix=desc.maxWorldMatrix=world;
++                            desc.loadCount=0;desc.coverPossible=desc.coversViewport=false;desc.extendedFlags={};desc.extendedType=DrawExtendedType::None;
++                            desc.geometryMode=(source.geometryMode&~source.cullBothMask)|source.shadingSmoothMask;
++                            const bool twoCycle=source.otherMode.cycleType()==G_CYC_2CYCLE;
++                            desc.otherMode.H=(twoCycle?G_CYC_2CYCLE:G_CYC_1CYCLE)|G_TP_PERSP|G_TF_BILERP|G_CD_DISABLE|G_AD_DISABLE;
++                            desc.otherMode.L=(source.otherMode.L&~(3U|ALPHA_CVG_SEL|CVG_X_ALPHA))|G_AC_THRESHOLD;
++                            desc.rdpParams.blendColor.w=0.025f;
++                            const float nativeVertexOpacity=d.normColBytes[anchor*4+3]/255.0f;
++                            const float nativePrimitiveOpacity=actorUsesPrimitiveAlpha(source.colorCombiner,source.otherMode)?std::clamp(float(source.rdpParams.primColor.w),0.0f,1.0f):1.0f;
++                            desc.rdpParams.primColor.w=opacity*nativeVertexOpacity*nativePrimitiveOpacity;
++                            static bool materialNoted=false;
++                            if(!materialNoted && p.name=="body" && std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
++                                fprintf(stderr,"HD actor material: vertex=%.3f primitive=%.3f output=%.3f fog=%u lights=%u sourceCC=%08x:%08x\n",nativeVertexOpacity,nativePrimitiveOpacity,float(desc.rdpParams.primColor.w),d.fogIndices[anchor],d.lightCounts[anchor],source.colorCombiner.L,source.colorCombiner.H);materialNoted=true;
++                            }
++                            if(opacity<0.999f)desc.otherMode.L=Z_CMP|IM_RD|FORCE_BL|ZMODE_XLU|0x00500000U;
++                            desc.colorCombiner=actorMaterialCombiner(twoCycle);
++                            if(section.texture>=0) {
++                                const auto& im=asset.images[section.texture];
++                                DrawCallTile tile{};tile.valid=true;tile.hdModel=true;tile.sampleWidth=tile.lineWidth=im.width;tile.sampleHeight=im.height;
++                                tile.tmemHashOrID=0x5241594844000000ULL+section.texture;tile.loadTile.fmt=G_IM_FMT_RGBA;tile.loadTile.siz=G_IM_SIZ_32b;
++                                tile.minTexcoord={0,0};tile.maxTexcoord={int(im.width),int(im.height)};
++                                desc.tileIndex=uint32_t(d.callTiles.size());desc.tileCount=1;desc.textureOn=1;
++                                d.callTiles.push_back(tile);
++                                interop::RDPTile rdp{};rdp.fmt=G_IM_FMT_RGBA;rdp.siz=G_IM_SIZ_32b;rdp.shifts=rdp.shiftt=1;
++                                rdp.lrs=float(im.width-1);rdp.lrt=float(im.height-1);rdp.cms=rdp.cmt=G_TX_CLAMP;rdp.nativeSampler=NATIVE_SAMPLER_CLAMP_CLAMP;
++                                d.rdpTiles.push_back(rdp);d.gpuTiles.emplace_back();
++                            }else{desc.tileCount=0;desc.textureOn=0;desc.colorCombiner.L=0x00ffffff;desc.colorCombiner.H=0xfffe793c;}
++                            call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
++                            for(auto i:section.indices)d.faceIndices.push_back(start+i);
++                            projection.addGameCall(call);++pair.gameCallCount;
++                        }
++                        ++parts;
++                    }
++                    // Keep the original faces intact for RT64's object matching,
++                    // interpolation, bounds and camera ownership. Only raster
++                    // submission is hidden, after a replacement has been emitted.
++                    projection.gameCalls[ci].callDesc.hdHiddenNative=true;
++                }
++            }
++        }
++    }
++    if(parts) {
++        // RT64 replays TMEM loads and consumes tile ranges in draw order. Model
++        // calls are inserted before later native calls, so merely appending their
++        // tiles would make those later textures upload against the wrong TMEM.
++        // Give every textured call its own ordered tile range, retaining the
++        // native load-operation sequence and skipping TMEM for model PNGs.
++        std::vector<DrawCallTile> tiles;
++        std::vector<interop::RDPTile> rdpTiles;
++        tiles.reserve(d.callTiles.size()+64);rdpTiles.reserve(d.rdpTiles.size()+64);
++        for(uint32_t fi=0;fi<workload.fbPairCount;++fi)for(uint32_t pi=0;pi<workload.fbPairs[fi].projectionCount;++pi) {
++            auto& p=workload.fbPairs[fi].projections[pi];
++            for(uint32_t ci=0;ci<p.gameCallCount;++ci) {
++                auto& call=p.gameCalls[ci].callDesc;
++                if(!call.tileCount)continue;
++                const uint32_t old=call.tileIndex;call.tileIndex=uint32_t(tiles.size());
++                for(uint32_t i=0;i<call.tileCount;++i) {tiles.push_back(d.callTiles[old+i]);rdpTiles.push_back(d.rdpTiles[old+i]);}
++            }
++        }
++        d.callTiles.swap(tiles);d.rdpTiles.swap(rdpTiles);d.gpuTiles.assign(d.callTiles.size(),{});
++        workload.drawRanges.callTiles.first=workload.drawRanges.rdpTiles.first=workload.drawRanges.gpuTiles.first=0;
++    }
++    uint32_t index=0;
++    for(uint32_t fi=0;fi<workload.fbPairCount;++fi)for(uint32_t pi=0;pi<workload.fbPairs[fi].projectionCount;++pi) {
++        auto& p=workload.fbPairs[fi].projections[pi];for(uint32_t ci=0;ci<p.gameCallCount;++ci)p.gameCalls[ci].callDesc.callIndex=index++;
++    }
++    workload.gameCallCount=index;
++    static uint64_t last=0;
++    if(parts&&steadyMs()>last+2000){if(std::getenv("RAYMAN2_HD_DIAGNOSTICS"))fprintf(stderr,"HD Rayman: %u animated parts replaced, native simulation retained\n",parts);last=steadyMs();}
++}
++} }
+--- a/src/hle/rt64_hd_model_research.h
++++ b/src/hle/rt64_hd_model_research.h
+@@ -32,8 +32,10 @@
+             const uint64_t hash=c.tileCount&&c.tileIndex<d.callTiles.size()?d.callTiles[c.tileIndex].tmemHashOrID:0;
+             fprintf(f,"c %u %u %u %u %llx %u %u %u\n",fi,pi,ci,p.transformsIndex,(unsigned long long)hash,c.geometryMode,c.otherMode.H,c.otherMode.L);
+             if(!p.usesViewport())continue;
+-            for(unsigned ti=0;ti<c.triangleCount;++ti,cursor+=3)
+-                fprintf(f,"f %u %u %u\n",d.faceIndices[cursor],d.faceIndices[cursor+1],d.faceIndices[cursor+2]);
++            size_t begin=c.hdGenerated?p.gameCalls[ci].meshDesc.faceIndicesStart:cursor;
++            for(unsigned ti=0;ti<c.triangleCount;++ti,begin+=3)
++                fprintf(f,"f %u %u %u\n",d.faceIndices[begin],d.faceIndices[begin+1],d.faceIndices[begin+2]);
++            if(!c.hdGenerated)cursor+=c.triangleCount*3;
+         }
+     }
+     fclose(f);
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -29,6 +29,7 @@
+ #include "rt64_interpreter.h"
+ #include "rt64_hd_grass.h"
+ #include "rt64_hd_model_research.h"
++#include "rt64_hd_actor.h"
+ 
+ //#define ASSERT_ON_BLENDER_EMULATION
+ #define SYNC_ON_EVERY_FB_PAIR 0
+@@ -806,6 +807,7 @@
+ 
+         auto uploadTile = [&](uint32_t rdpTileIndex, FramebufferPair &fbPair, const DrawCall &drawCall) {
+             auto &callTile = workload.drawData.callTiles[rdpTileIndex];
++            if (callTile.hdModel) return;
+             if (!callTile.valid) {
+                 return;
+             }
+@@ -1281,6 +1283,7 @@
+             }
+         }
+ 
++        const uint32_t hdActorNativeCount=workload.drawData.vertexCount();
+         if (HD::grass.load() || HD::particles.load() || HD::leaves.load() || HD::water.load()) {
+             // Texture uploads happen later, after GPU framebuffer dependencies. Replay only the
+             // CPU TMEM loads to identify reviewed CI4 turf without changing upload hashes or state.
+@@ -1320,9 +1323,10 @@
+                 }
+             }
+             std::memcpy(rdp->TMEM, savedTMEM.data(), savedTMEM.size());
+-            HD::captureModelResearch(workload);
+             HD::generateTerrainDetails(workload,ext.userConfig->developerMode);
+         }
++        HD::replaceRaymanModel(workload,*ext.textureCache,hdActorNativeCount,ext.userConfig->developerMode);
++        HD::captureModelResearch(workload);
+ 
+         // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
+         const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
+--- a/src/render/rt64_framebuffer_renderer.cpp
++++ b/src/render/rt64_framebuffer_renderer.cpp
+@@ -1762,7 +1762,7 @@
+                                 (call.shaderDesc.otherMode.cvgDst() == CVG_DST_WRAP) || (call.shaderDesc.otherMode.cvgDst() == CVG_DST_SAVE));
+                         }
+                         
+-                        triangles.faceCount = p.drawsNothing ? 0 : call.callDesc.triangleCount;
++                        triangles.faceCount = (p.drawsNothing || call.callDesc.hdHiddenNative) ? 0 : call.callDesc.triangleCount;
+                         triangles.vertexTestZ = (vertexTestZCallIndex >= 0);
+                         triangles.postBlendDitherNoise = false;
+ 
+@@ -2334,4 +2334,4 @@
+         unsigned int im3dVertexCount;
+     };
+ };
+-*/
+\ No newline at end of file
++*/
+--- a/src/render/rt64_texture_cache.cpp
++++ b/src/render/rt64_texture_cache.cpp
+@@ -1087,6 +1087,16 @@
+                 for (size_t i = 0; i < queueSize; i++) {
+                     static uint32_t TMEMGlobalCounter = 0;
+                     const TextureUpload &upload = queueCopy[i];
++                    if (upload.encodedImage) {
++                        replacementUploadResources.emplace_back();
++                        Texture* image = loadTextureFromBytes(copyWorker->device,copyWorker->commandList.get(),upload.bytesTMEM,replacementUploadResources.back());
++                        // Model images are validated before they enter this queue.
++                        if (!image) throw std::runtime_error("Unable to decode HD model image");
++                        image->creationFrame=upload.creationFrame;
++                        textureMapAdditions.emplace_back(TextureMapAddition{upload.hash,image});
++                        afterDecodeBarriers.emplace_back(image->texture.get(),RenderTextureLayout::SHADER_READ);
++                        continue;
++                    }
+                     Texture *newTexture = new Texture();
+                     newTexture->creationFrame = upload.creationFrame;
+                     textureMapAdditions.emplace_back(TextureMapAddition{ upload.hash, newTexture });
+@@ -1119,6 +1129,7 @@
+                     const TextureUpload &upload = queueCopy[i];
+                     const uint32_t byteCount = uint32_t(upload.bytesTMEM.size());
+                     Texture *dstTexture = textureMapAdditions[i].texture;
++                    if (upload.encodedImage) continue;
+                     if (byteCount > 0) {
+                         copyWorker->commandList->copyTextureRegion(
+                             RenderTextureCopyLocation::Subresource(dstTexture->tmem.get()),
+@@ -1139,7 +1150,7 @@
+                         beforeDecodeBarriers.emplace_back(dstTexture->texture.get(), RenderTextureLayout::GENERAL);
+                     }
+ 
+-                    addResolvedPaths(upload.hash, upload.width, upload.height, upload.tlut, upload.loadTile, upload.bytesTMEM, upload.decodeTMEM, resolvedPathQueueCopy);
++                    if (!upload.encodedImage) addResolvedPaths(upload.hash, upload.width, upload.height, upload.tlut, upload.loadTile, upload.bytesTMEM, upload.decodeTMEM, resolvedPathQueueCopy);
+                 }
+ 
+                 replacementMapAdditions.clear();
+@@ -1285,7 +1296,7 @@
+         }
+     }
+ 
+-    void TextureCache::queueGPUUploadTMEM(uint64_t hash, uint64_t creationFrame, const uint8_t *bytes, int bytesCount, int width, int height, uint32_t tlut, const LoadTile &loadTile, bool decodeTMEM) {
++    void TextureCache::queueGPUUploadTMEM(uint64_t hash, uint64_t creationFrame, const uint8_t *bytes, int bytesCount, int width, int height, uint32_t tlut, const LoadTile &loadTile, bool decodeTMEM, bool encodedImage) {
+         assert(!decodeTMEM || ((width > 0) && (height > 0)));
+ 
+         TextureUpload newUpload;
+@@ -1297,6 +1308,7 @@
+         newUpload.loadTile = loadTile;
+         newUpload.bytesTMEM = (bytes != nullptr) ? std::vector<uint8_t>(bytes, bytes + bytesCount) : std::vector<uint8_t>();
+         newUpload.decodeTMEM = decodeTMEM;
++        newUpload.encodedImage = encodedImage;
+ 
+         {
+             std::unique_lock queueLock(uploadQueueMutex);
+--- a/src/render/rt64_texture_cache.h
++++ b/src/render/rt64_texture_cache.h
+@@ -44,6 +44,7 @@
+         LoadTile loadTile;
+         std::vector<uint8_t> bytesTMEM;
+         bool decodeTMEM;
++        bool encodedImage = false;
+     };
+ 
+     struct LowMipCacheTexture {
+@@ -240,7 +241,7 @@
+         TextureCache(RenderWorker *directWorker, RenderWorker *copyWorker, uint32_t threadCount, const ShaderLibrary *shaderLibrary);
+         ~TextureCache();
+         void uploadThreadLoop();
+-        void queueGPUUploadTMEM(uint64_t hash, uint64_t creationFrame, const uint8_t *bytes, int bytesCount, int width, int height, uint32_t tlut, const LoadTile &loadTile, bool decodeTMEM);
++        void queueGPUUploadTMEM(uint64_t hash, uint64_t creationFrame, const uint8_t *bytes, int bytesCount, int width, int height, uint32_t tlut, const LoadTile &loadTile, bool decodeTMEM, bool encodedImage = false);
+         void waitForGPUUploads();
+         void addResolvedPaths(uint64_t hash, uint32_t width, uint32_t height, uint32_t tlut, const LoadTile &loadTile, const std::vector<uint8_t> &bytesTMEM, bool decodeTMEM, std::vector<ReplacementResolvedPath> &resolvedPaths, uint64_t exclusiveDbHash = 0);
+         bool useTexture(uint64_t hash, uint64_t submissionFrame, uint32_t &textureIndex, interop::float2 &textureScale, interop::float3 &textureDimensions, bool &textureReplaced, bool &hasMipmaps, bool &shiftedByHalf);
+@@ -274,4 +275,4 @@
+         static bool setLowMipCache(RenderDevice *device, RenderCommandList *commandList, const uint8_t *bytes, size_t byteCount, std::unique_ptr<RenderBuffer> &dstUploadResource, std::unordered_map<std::string, LowMipCacheTexture> &dstTextureMap, uint64_t &totalMemory);
+         static Texture *loadTextureFromBytes(RenderDevice *device, RenderCommandList *commandList, const std::vector<uint8_t> &fileBytes, std::unique_ptr<RenderBuffer> &dstUploadResource, RenderPool *resourcePool = nullptr, std::mutex *uploadResourcePoolMutex = nullptr);
+     };
+-};
+\ No newline at end of file
++};

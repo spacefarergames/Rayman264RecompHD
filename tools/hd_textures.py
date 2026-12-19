@@ -185,15 +185,46 @@ def read_png_rgba(path):
     return width, height, pixels
 
 
-def preserve_alpha(source, output):
-    """Keep N64 coverage/cutouts exact; AI processes color, never the alpha mask."""
+def soft_alpha_source(source):
+    """Intensity/IA materials carry the fades used by glows, flame and hit sprites."""
+    try:
+        info=json.loads(source.with_suffix(".tile.json").read_text())
+        return info.get("tile",{}).get("fmt") in (3,4) or info.get("tlut")=="IA16"
+    except (OSError,ValueError):
+        return False
+
+
+def preserve_alpha(source, output, soft=False):
+    """Preserve cutout coverage; reconstruct native translucent fades at HD resolution."""
     sw, sh, original = read_png_rgba(source)
     width, height, pixels = read_png_rgba(output)
     if width != sw * 4 or height != sh * 4:
         raise ValueError("Invalid alpha replacement dimensions")
-    for y in range(height):
+    alpha=original[3::4]
+    if soft and any(0 < a < 255 for a in alpha):
+        # Pixel-centered separable bilinear interpolation, with integer weights.
+        # This runs on the background worker and never asks AI to invent alpha.
+        xweights=[]
         for x in range(width):
-            pixels[(y * width + x) * 4 + 3] = original[((y // 4) * sw + x // 4) * 4 + 3]
+            q=2*x-3;left=q//8
+            xweights.append((max(0,min(sw-1,left)),max(0,min(sw-1,left+1)),q%8))
+        rows={}
+        def row(y):
+            if y not in rows:
+                src=alpha[y*sw:(y+1)*sw]
+                rows[y]=[src[x0]*(8-w)+src[x1]*w for x0,x1,w in xweights]
+            return rows[y]
+        for y in range(height):
+            q=2*y-3;top=q//8;wy=q%8
+            r0=row(max(0,min(sh-1,top)));r1=row(max(0,min(sh-1,top+1)))
+            pixels[(y*width)*4+3:((y+1)*width)*4:4]=bytes((a*(8-wy)+b*wy+32)//64 for a,b in zip(r0,r1))
+            # At most the two source rows needed by the next output row.
+            if len(rows)>3:
+                rows={k:v for k,v in rows.items() if k>=top}
+    else:
+        for y in range(height):
+            src=alpha[(y//4)*sw:(y//4+1)*sw]
+            pixels[y*width*4+3:(y+1)*width*4:4]=bytes(a for a in src for _ in range(4))
     write_png(output, width, height, pixels)
 
 
@@ -226,6 +257,29 @@ class Worker:
         (self.pack / "textures").mkdir(parents=True, exist_ok=True)
         self.state_path = root / "state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        # A distributed/imported pack must survive first launch with no worker
+        # state. Its entries remain visible while newly seen assets are generated.
+        try:
+            manifest=json.loads((self.pack/"rt64.json").read_text())
+            for entry in manifest.get("textures",[]):
+                key=entry.get("hashes",{}).get("rt64","")
+                relative=entry.get("path","");path=Path(relative)
+                if re.fullmatch(r"[0-9a-f]{16}",key) and not path.is_absolute() and ".." not in path.parts and (self.pack/path).is_file():
+                    self.state.setdefault(key,{"path":relative,"prebuilt":True,"alphaPolicy":2})
+        except (OSError,ValueError,TypeError):
+            pass
+
+        self.bundled_keys = set()
+        if os.environ.get("RECOMPLAUNCHER_DATA"):
+            baseline = Path(__file__).resolve().parents[1] / "hd" / "pack"
+            try:
+                for entry in json.loads((baseline / "rt64.json").read_text()).get("textures", []):
+                    key = entry.get("hashes", {}).get("rt64", "")
+                    relative = Path(entry.get("path", ""))
+                    if re.fullmatch(r"[0-9a-f]{16}", key) and not relative.is_absolute() and ".." not in relative.parts and (baseline / relative).is_file():
+                        self.bundled_keys.add(key)
+            except (OSError, ValueError, TypeError):
+                pass
         self.retry = {}
         self.fingerprints = {}
         self.playing = False
@@ -247,7 +301,8 @@ class Worker:
 
     def settings(self):
         try:
-            return json.loads((self.root.parent / "graphics.json").read_text())
+            folder = Path(os.environ["RECOMPLAUNCHER_DATA"]) if os.environ.get("RECOMPLAUNCHER_DATA") else self.root.parent
+            return json.loads((folder / "graphics.json").read_text())
         except (OSError, ValueError):
             return {}
 
@@ -314,6 +369,8 @@ class Worker:
             if not match or (not force and time.time() - source.stat().st_mtime < 0.15):
                 continue
             key = match[1]
+            if key in self.bundled_keys:
+                continue
             if time.monotonic() < self.retry.get(key, 0):
                 continue
             try:
@@ -327,13 +384,15 @@ class Worker:
                     fingerprint = hashlib.sha256(source.read_bytes() + self.model_key.encode()).hexdigest()
                     self.fingerprints[key]=(signature,width,height,fingerprint)
                 previous = self.state.get(key, {})
+                if previous.get("prebuilt") and (self.pack/previous["path"]).is_file():
+                    continue
                 if previous.get("fingerprint") == fingerprint and (self.pack / previous["path"]).exists():
-                    if previous.get("alphaPolicy") != 1:
-                        relative = f"textures/{key}.{fingerprint[:16]}.alpha1.png"
+                    if previous.get("alphaPolicy") != 2:
+                        relative = f"textures/{key}.{fingerprint[:16]}.alpha2.png"
                         target = self.pack / relative
                         shutil.copyfile(self.pack / previous["path"], target)
-                        preserve_alpha(source, target)
-                        self.state[key] = {"fingerprint": fingerprint, "path": relative, "alphaPolicy": 1}
+                        preserve_alpha(source, target, soft=soft_alpha_source(source))
+                        self.state[key] = {"fingerprint": fingerprint, "path": relative, "alphaPolicy": 2}
                         atomic_json(self.state_path, self.state)
                         self.publish()
                     continue
@@ -379,10 +438,10 @@ class Worker:
                         temp = outputs / source.name
                         if png_size(temp) != (width * 4, height * 4):
                             raise ValueError("Upscayl returned the wrong dimensions")
-                        preserve_alpha(source, temp)
-                        relative = f"textures/{key}.{fingerprint[:16]}.alpha1.png"
+                        preserve_alpha(source, temp, soft=soft_alpha_source(source))
+                        relative = f"textures/{key}.{fingerprint[:16]}.alpha2.png"
                         temp.replace(self.pack / relative)
-                        self.state[key] = {"fingerprint": fingerprint, "path": relative, "alphaPolicy": 1}
+                        self.state[key] = {"fingerprint": fingerprint, "path": relative, "alphaPolicy": 2}
                         atomic_json(self.state_path, self.state)
                         self.publish()
                         changed = True

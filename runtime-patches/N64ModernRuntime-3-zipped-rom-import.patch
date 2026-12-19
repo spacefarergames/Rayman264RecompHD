@@ -1,0 +1,43 @@
+--- a/librecomp/src/recomp.cpp
++++ b/librecomp/src/recomp.cpp
+@@ -16,6 +16,9 @@
+ #include <charconv>
+ 
+ #include "recomp.h"
++#include "miniz/miniz.h"
++#include <algorithm>
++#include <cctype>
+ #include "librecomp/overlays.hpp"
+ #include "librecomp/game.hpp"
+ #include "xxHash/xxh3.h"
+@@ -445,6 +448,30 @@
+ 
+     if (rom_data.empty()) {
+         return recomp::RomValidationError::FailedToOpen;
++    }
++
++    // ZIP support shares the same byte-order normalization and ROM validation
++    // as the picker and --game. Never extract archive paths to the filesystem.
++    if(rom_data.size()>=4 && rom_data[0]=='P' && rom_data[1]=='K') {
++        if(rom_data.size()>64*1024*1024)return recomp::RomValidationError::NotARom;
++        mz_zip_archive zip{};
++        if(!mz_zip_reader_init_mem(&zip,rom_data.data(),rom_data.size(),0))return recomp::RomValidationError::NotARom;
++        int selected=-1;size_t size=0;bool ambiguous=false;
++        const auto count=mz_zip_reader_get_num_files(&zip);
++        if(count<=128)for(mz_uint i=0;i<count;++i) {
++            mz_zip_archive_file_stat stat{};
++            if(!mz_zip_reader_file_stat(&zip,i,&stat) || stat.m_is_directory)continue;
++            auto ext=std::filesystem::u8path(stat.m_filename).extension().string();
++            std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return char(std::tolower(c));});
++            if((ext==".z64" || ext==".n64" || ext==".v64") && stat.m_uncomp_size>=64 && stat.m_uncomp_size<=64*1024*1024) {
++                if(selected>=0)ambiguous=true;selected=int(i);size=size_t(stat.m_uncomp_size);
++            }
++        }
++        std::vector<uint8_t> unpacked(size);
++        const bool good=selected>=0 && !ambiguous && mz_zip_reader_extract_to_mem(&zip,mz_uint(selected),unpacked.data(),unpacked.size(),0);
++        mz_zip_reader_end(&zip);
++        if(!good)return recomp::RomValidationError::NotARom;
++        rom_data=std::move(unpacked);
+     }
+ 
+     // Pad the rom to the nearest multiple of 4 bytes.

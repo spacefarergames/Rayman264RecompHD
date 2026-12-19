@@ -1,0 +1,17 @@
+--- a/librecomp/src/config.cpp
++++ b/librecomp/src/config.cpp
+@@ -473,12 +473,11 @@
+ }
+ 
+ ConfigValueVariant Config::parse_config_option_json_value(const nlohmann::json& json_value, const ConfigOption &option) {
+-#ifdef __EMSCRIPTEN__
+-    // An option the file leaves out is at its default (get_storage_json), which an option's own parser isn't given.
++    // Launcher-created settings may contain only the player's selections.
++    // Missing keys use their schema defaults before a custom parser sees null.
+     if (json_value.is_null()) {
+         return get_option_default_value(option.id);
+     }
+-#endif
+     if (json_parse_option_map.contains(option.id)) {
+         return json_parse_option_map[option.id](json_value);
+     }

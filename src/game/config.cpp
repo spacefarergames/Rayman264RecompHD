@@ -16,12 +16,18 @@
 
 static void apply_hd_options() {
     auto& config = recompui::config::get_graphics_config();
+    RT64::HD::planarShadows = std::get<bool>(config.get_option_value("hd_planar_shadows"));
+    RT64::HD::planarWorld = std::get<bool>(config.get_option_value("hd_planar_world"));
+    RT64::HD::planarStrength = float(std::get<double>(config.get_option_value("hd_planar_strength"))) / 100.0f;
+    RT64::HD::planarSoftness = float(std::get<double>(config.get_option_value("hd_planar_softness"))) / 100.0f;
+    RT64::HD::raymanModel = std::get<bool>(config.get_option_value("hd_rayman_model"));
     RT64::HD::bloom = float(std::get<double>(config.get_option_value("hd_bloom"))) / 100.0f;
     RT64::HD::lighting = float(std::get<double>(config.get_option_value("hd_lighting"))) / 100.0f;
     RT64::HD::shadows = float(std::get<double>(config.get_option_value("hd_shadows"))) / 100.0f;
     RT64::HD::capture = std::get<bool>(config.get_option_value("hd_capture"));
     RT64::HD::capture2D = std::get<bool>(config.get_option_value("hd_capture_2d"));
     RT64::HD::ao = float(std::get<double>(config.get_option_value("hd_ao"))) / 100.0f;
+    RT64::HD::compatibilityMode = std::get<uint32_t>(config.get_option_value("hd_compatibility"));
     RT64::HD::effectQuality = std::get<uint32_t>(config.get_option_value("hd_effect_quality"));
     RT64::HD::leaves = std::get<bool>(config.get_option_value("hd_leaves"));
     RT64::HD::leafDensity = float(std::get<double>(config.get_option_value("hd_leaf_density"))) / 100.0f;
@@ -56,6 +62,14 @@ void r2::init_config() {
     );
     recompui::config::create_controls_tab();
     auto& graphics = recompui::config::create_graphics_tab();
+    graphics.add_bool_option("hd_rayman_model", "HD Rayman Model", "Use the promo-art Rayman model, following the original game's body-part transforms and vertex deformations. Unrecognized parts keep their original rendering. This changes appearance only; movement, attacks and collision remain the game's own.", true);
+    graphics.add_option_change_callback("hd_rayman_model", [](auto,auto,recomp::config::OptionChangeContext context) { if(context==recomp::config::OptionChangeContext::Permanent)apply_hd_options(); });
+    graphics.add_bool_option("hd_planar_shadows", "Soft Planar Shadows", "Project animated character silhouettes onto visible ground triangles, with feathered edges and no ray tracing. Recognized native blob shadows are hidden only after a replacement is ready.", true);
+    graphics.add_bool_option("hd_planar_world", "Object and Geometry Shadows", "Also project nearby compact opaque objects and level meshes onto ground. Distance and mesh budgets limit cost; large combined level meshes retain contact shadows.", true);
+    graphics.add_percent_number_option("hd_planar_strength", "Planar Shadow Strength", "Darkness of projected ground shadows. Zero disables the pass.", 35.0);
+    graphics.add_percent_number_option("hd_planar_softness", "Planar Shadow Softness", "Feather width increases with height above the receiving surface.", 60.0);
+    const std::vector<recomp::config::ConfigOptionEnumOption> compatibility = {{0,"Auto","Auto"},{1,"Compatibility","Compatibility"},{2,"Full","Full"}};
+    graphics.add_enum_option("hd_compatibility", "GPU Compatibility", "Auto selects a simpler 32-bit post-processing path for integrated/shared-memory and low-memory GPUs. Compatibility keeps lighting, bloom, AO and contact shadows with fixed small sample counts. Full uses the selected effects quality. Restart after changing this to update the framebuffer format.", compatibility, uint32_t(0));
     graphics.add_percent_number_option("hd_lighting", "Dynamic Lighting", "Stable world lighting with a soft player-following fill light, reconstructed from matching scene depth. Zero restores original lighting.", 30.0);
     graphics.add_percent_number_option("hd_bloom", "Bloom", "Soft glow around bright pixels. Set to zero to disable.", 20.0);
     graphics.add_percent_number_option("hd_shadows", "Real-time Contact Shadows", "Depth-based shadows near visible surfaces. Screen-space shadows cannot include objects outside the view. Set to zero to disable.", 35.0);
@@ -78,7 +92,7 @@ void r2::init_config() {
         {0, "AfterPlay", "After play"}, {1, "Background", "Background"}, {2, "Fast", "Fast"}
     };
     graphics.add_enum_option("hd_upscale_budget", "Upscayl GPU Budget", "Background uses small throttled batches so completed textures become visible during play. Fast finishes the queue sooner but competes more with rendering. After play saves GPU work until the game closes. Upscayl Lite is used in every mode.", budgets, uint32_t(1));
-    for (const auto* id : {"hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_strength", "hd_framebuffers"}) {
+    for (const auto* id : {"hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_strength", "hd_framebuffers"}) {
         graphics.add_option_change_callback(id, [](auto, auto, recomp::config::OptionChangeContext context) {
             if (context == recomp::config::OptionChangeContext::Permanent) apply_hd_options();
         });

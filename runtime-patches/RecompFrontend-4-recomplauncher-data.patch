@@ -1,0 +1,48 @@
+--- a/recompui/src/renderer/rt64_render_context.cpp
++++ b/recompui/src/renderer/rt64_render_context.cpp
+@@ -15,6 +15,7 @@
+ #include "ultramodern/config.hpp"
+ 
+ #include "renderer.h"
++#include "util/file.h"
+ #include "recompui/recompui.h"
+ #include "recompui/config.h"
+ #include "concurrentqueue.h"
+@@ -302,6 +303,10 @@
+     // Set up the RT64 application configuration fields.
+     RT64::ApplicationConfiguration appConfig;
+     appConfig.useConfigurationFile = false;
++    if(std::getenv("RECOMPLAUNCHER_DATA")) {
++        appConfig.detectDataPath=false;
++        appConfig.dataPath=recompui::file::get_app_folder_path()/"cache"/"rt64";
++    }
+ 
+     // Create the RT64 application.
+     app = std::make_unique<RT64::Application>(appCore, appConfig);
+@@ -585,6 +590,10 @@
+         // Build the path list from the sorted mod list.
+         std::vector<RT64::ReplacementDirectory> replacement_directories;
+         replacement_directories.reserve(enabled_texture_packs.size() + 1);
++        // Keep the shipped pack read-only; mutable launcher captures live in its
++        // data/cache/hd. Later directories override this bundled baseline.
++        if(std::getenv("RECOMPLAUNCHER_DATA") && RT64::HD::textures.load() && std::filesystem::exists("hd/pack/rt64.json"))
++            replacement_directories.emplace_back(RT64::ReplacementDirectory(std::filesystem::path("hd/pack")));
+         // RT64 resolves later directories first. Explicit mods override generated HD.
+         if (hd_available && RT64::HD::textures.load()) {
+             replacement_directories.emplace_back(RT64::ReplacementDirectory(hd_root / "pack"));
+--- a/recompui/src/util/file.cpp
++++ b/recompui/src/util/file.cpp
+@@ -170,6 +170,13 @@
+ #endif
+ 
+     std::filesystem::path file::get_app_folder_path() {
++        // RecompLauncher owns one portable data root on every native platform.
++        // It takes precedence over the adjacent portable marker.
++#ifdef _WIN32
++        if(const wchar_t* data=_wgetenv(L"RECOMPLAUNCHER_DATA");data && *data)return std::filesystem::absolute(data);
++#else
++        if(const char* data=std::getenv("RECOMPLAUNCHER_DATA");data && *data)return std::filesystem::absolute(std::filesystem::u8path(data));
++#endif
+         // directly check for portable.txt (windows and native linux binary)
+         if (std::filesystem::exists("portable.txt")) {
+             return std::filesystem::current_path();

@@ -1,3 +1,4 @@
+#include "launcher_support.h"
 // Rayman 2: Recompiled on RecompFrontend: its launcher (Load ROM, Start Game), settings menus, input and RT64
 // render context. The natives the patches call are recomp_api.cpp, the settings config.cpp, and each input poll hands
 // the mouse's motion to mouse_look.cpp.
@@ -57,6 +58,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <shellapi.h>
 #include <timeapi.h>
 #include "SDL_syswm.h"
 #endif
@@ -67,7 +69,7 @@
 #include "window_icon_bmp.h"
 #endif
 
-const std::string version_string = "1.0.2";
+const std::string version_string = "1.0.3";
 
 template<typename... Ts>
 void exit_error(const char* str, Ts ...args) {
@@ -373,6 +375,8 @@ static std::vector<ScriptedLevel> level_script;
 static std::vector<ScriptedInput> mouse_script;
 // Development-only A/B controls: <seconds> hdset <lighting percent> <vegetation 0/1>.
 static std::vector<ScriptedInput> hd_script;
+static std::vector<ScriptedInput> model_script;
+static double input_quit_at = -1.0;
 
 static void load_input_script(const char* path) {
     FILE* f = fopen(path, "r");
@@ -384,8 +388,14 @@ static void load_input_script(const char* path) {
     while (fgets(line, sizeof(line), f) != nullptr) {
         ScriptedInput in{};
         char level[30];
-        if (line[0] != '#' && sscanf(line, "%lf go %29s", &in.at, level) == 2) {
+        if (line[0]!='#' && sscanf(line,"%lf %29s",&in.at,level)==2 && strcmp(level,"quit")==0) {
+            input_quit_at=in.at;
+        }
+        else if (line[0] != '#' && sscanf(line, "%lf go %29s", &in.at, level) == 2) {
             level_script.push_back({ in.at, level });
+        }
+        else if(line[0]!='#' && sscanf(line,"%lf hdmodel %u",&in.at,&in.buttons)==2) {
+            model_script.push_back(in);
         }
         else if(line[0]!='#' && sscanf(line,"%lf hdset %f %u",&in.at,&in.x,&in.buttons)==3) {
             hd_script.push_back(in);
@@ -402,10 +412,18 @@ static void load_input_script(const char* path) {
 
 static bool get_n64_input(int player_index, uint16_t* buttons_out, float* x_out, float* y_out) {
     bool ret = recompinput::profiles::get_n64_input(player_index, buttons_out, x_out, y_out);
-    if ((!input_script.empty() || !level_script.empty() || !mouse_script.empty() || !hd_script.empty()) && player_index == 0) {
+    if ((!input_script.empty() || !level_script.empty() || !mouse_script.empty() || !hd_script.empty() || !model_script.empty() || input_quit_at>=0) && player_index == 0) {
         static const auto start = std::chrono::steady_clock::now();
         double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if(input_quit_at>=0 && now>=input_quit_at) {
+            SDL_Event quit{};quit.type=SDL_QUIT;SDL_PushEvent(&quit);input_quit_at=-1;
+        }
         static size_t next_hd=0;
+        static size_t next_model=0;
+        while(next_model<model_script.size() && model_script[next_model].at<=now) {
+            RT64::HD::raymanModel=model_script[next_model++].buttons!=0;
+            fprintf(stderr,"--input: HD model %s at %.1f s\n",RT64::HD::raymanModel.load()?"on":"off",now);
+        }
         while(next_hd<hd_script.size() && hd_script[next_hd].at<=now) {
             const auto& hd=hd_script[next_hd++];
             RT64::HD::lighting=std::clamp(hd.x,0.0f,100.0f)/100.0f;
@@ -499,8 +517,24 @@ void print_stacks_after(double seconds);
 
 int main(int argc, char** argv) {
     install_crash_trace();
+    std::filesystem::path launch_game;
+#ifdef _WIN32
+    int wide_argc=0;wchar_t** wide_argv=CommandLineToArgvW(GetCommandLineW(),&wide_argc);
+#endif
+    const auto argument_path=[&](int index,size_t prefix=0) {
+#ifdef _WIN32
+        if(wide_argv && index<wide_argc)return std::filesystem::absolute(std::filesystem::path(wide_argv[index]+prefix));
+#endif
+        return std::filesystem::absolute(std::filesystem::u8path(argv[index]+prefix));
+    };
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--boot") == 0) {
+        if (strcmp(argv[i], "--game") == 0 && i+1<argc) {
+            launch_game=argument_path(++i);autoboot=true;
+        }
+        else if (strncmp(argv[i], "--game=", 7) == 0) {
+            launch_game=argument_path(i,7);autoboot=true;
+        }
+        else if (strcmp(argv[i], "--boot") == 0) {
             autoboot = true;
         }
         else if (strcmp(argv[i], "--boot-after") == 0 && i + 1 < argc) {
@@ -518,6 +552,9 @@ int main(int argc, char** argv) {
         }
     }
 
+#ifdef _WIN32
+    if(wide_argv)LocalFree(wide_argv);
+#endif
     recomp::Version project_version{};
     if (!recomp::Version::from_string(version_string, project_version)) {
         ultramodern::error_handling::message_box(("Invalid version string: " + version_string).c_str());
@@ -563,12 +600,23 @@ int main(int argc, char** argv) {
     recompui::programconfig::set_program_name(std::string{ r2::program_name });
     recompui::programconfig::set_program_id(std::u8string{ r2::program_id });
 
+    const auto data_folder=recompui::file::get_app_folder_path();
+    launcher_support::seed_defaults(data_folder);
+    if(const char* managed=std::getenv("RECOMPLAUNCHER");managed && std::strcmp(managed,"1")==0) {
+        std::error_code error;std::filesystem::create_directories(data_folder/"logs",error);
+        if(!error) {
+#ifdef _WIN32
+            FILE* stream=nullptr;_wfreopen_s(&stream,(data_folder/L"logs"/L"game.log").c_str(),L"w",stderr);
+#else
+            std::freopen((data_folder/"logs"/"game.log").c_str(),"w",stderr);
+#endif
+        }
+    }
     // From here a crash in a Windows build writes a report and a minidump into the config folder and names them in a
     // box (crash_report.cpp).
-    crash_report::install(recompui::file::get_app_folder_path(),
+    crash_report::install(std::getenv("RECOMPLAUNCHER_DATA")?data_folder/"logs":data_folder,
         std::string{ r2::program_name } + " v" + version_string);
 
-    hd_textures::start_bundled_worker(recompui::file::get_app_folder_path());
 
     SDL_InitSubSystem(SDL_INIT_AUDIO);
     reset_audio(48000);
@@ -600,6 +648,16 @@ int main(int argc, char** argv) {
     fprintf(stderr,"Embedded Rayman 2 image validated (%lu bytes)\n",static_cast<unsigned long>(size));
 #endif
 
+    if(!launch_game.empty()) {
+        const auto result=recomp::select_rom(launch_game,supported_games[0].game_id);
+        if(result!=recomp::RomValidationError::Good) {
+            fprintf(stderr,"The selected copy could not be imported. Use Rayman 2 USA revision 1.0 (.z64, .n64, .v64, or a ZIP containing one ROM). Error %d.\n",int(result));
+            return 2;
+        }
+        recomp::check_all_stored_roms();
+        fprintf(stderr,"Launcher: supported game imported and ready\n");
+    }
+    hd_textures::start_bundled_worker(data_folder);
     recompui::register_ui_exports();
 
     r2::register_overlays();

@@ -73,6 +73,23 @@ class AlphaTests(unittest.TestCase):
             self.assertEqual(list(rgba[3::4]), ([0]*4+[128]*4+[255]*4)*4)
             self.assertEqual(rgba[:3], bytes([50,60,70]))
 
+    def test_soft_effect_alpha_is_smooth_and_does_not_invent_coverage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, output=Path(folder)/"source.png",Path(folder)/"out.png"
+            write_png(source,2,1,bytes([20,30,40,0, 20,30,40,128]))
+            write_png(output,8,4,bytes([90,100,110,255])*32)
+            preserve_alpha(source,output,soft=True)
+            _,_,rgba=read_png_rgba(output)
+            self.assertEqual(list(rgba[3:32:4]),[0,0,16,48,80,112,128,128])
+            self.assertEqual(list(rgba[0:32:4]),[90]*8)
+    def test_binary_leaf_and_font_masks_remain_exact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source,output=Path(folder)/"source.png",Path(folder)/"out.png"
+            write_png(source,2,1,bytes([1,2,3,0,1,2,3,255]))
+            write_png(output,8,4,bytes([9,8,7,17])*32)
+            preserve_alpha(source,output,soft=True)
+            self.assertEqual(list(read_png_rgba(output)[2][3:32:4]),[0]*4+[255]*4)
+
 
 class PipelineTests(unittest.TestCase):
     def setUp(self):
@@ -102,14 +119,25 @@ class PipelineTests(unittest.TestCase):
         key = "0123456789abcdef"
         original_path = self.worker.state[key]["path"]
         del self.worker.state[key]["alphaPolicy"]
-        legacy_path = original_path.replace(".alpha1", "")
+        legacy_path = original_path.replace(".alpha2", "")
         (self.worker.pack/original_path).rename(self.worker.pack/legacy_path)
         self.worker.state[key]["path"] = legacy_path
         with patch("hd_textures.subprocess.run") as gpu:
             self.worker.scan(force=True)
             gpu.assert_not_called()
-        self.assertEqual(self.worker.state[key]["alphaPolicy"], 1)
+        self.assertEqual(self.worker.state[key]["alphaPolicy"], 2)
         self.assertNotEqual(self.worker.state[key]["path"], legacy_path)
+
+    def test_bundled_pack_survives_first_worker_launch_without_state(self):
+        key="0123456789abcdef";relative="textures/bundled.png"
+        (self.worker.pack/relative).write_bytes(png(8,12))
+        (self.worker.pack/"rt64.json").write_text(json.dumps({"textures":[{"path":relative,"hashes":{"rt64":key}}]}))
+        worker=Worker(self.root,self.binary,self.root,"test")
+        self.assertTrue(worker.state[key]["prebuilt"])
+        with patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(worker.scan(force=True));gpu.assert_not_called()
+        db=json.loads((worker.pack/"rt64.json").read_text())
+        self.assertEqual(db["textures"][0]["path"],relative)
 
     def test_incremental_and_archive(self):
         with patch("hd_textures.subprocess.run", side_effect=self.upscale) as gpu:
@@ -220,6 +248,19 @@ class PipelineTests(unittest.TestCase):
         (self.root / "performance.json").write_text(json.dumps({"updated_ms":0,"cooldown_ms":999999}))
         self.worker.playing=True
         self.assertFalse(self.worker.background_paused())
+
+    def test_launcher_cache_reads_shared_data_settings(self):
+        data = self.root.parent / "managed"
+        data.mkdir()
+        (data / "graphics.json").write_text(json.dumps({"hd_upscale_budget": "AfterPlay"}))
+        with patch.dict(os.environ, {"RECOMPLAUNCHER_DATA": str(data)}):
+            self.assertEqual(self.worker.budget(), 0)
+
+    def test_bundled_launcher_textures_do_not_schedule_duplicate_ai(self):
+        self.worker.bundled_keys.add("0123456789abcdef")
+        with patch("hd_textures.subprocess.run") as gpu:
+            self.assertFalse(self.worker.scan(force=True))
+            gpu.assert_not_called()
 
     def test_unchanged_sources_are_not_reread(self):
         with patch("hd_textures.subprocess.run",side_effect=self.upscale):

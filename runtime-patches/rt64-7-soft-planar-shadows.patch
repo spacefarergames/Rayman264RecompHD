@@ -1,0 +1,320 @@
+--- a/src/common/rt64_hd_composition.h
++++ b/src/common/rt64_hd_composition.h
+@@ -14,4 +14,14 @@
+     std::rotate(pair.projections.begin()+insertion,pair.projections.begin()+originalCount,pair.projections.begin()+pair.projectionCount);
+     for(auto& sprite:sprites)if(sprite.fbPairIndex==framebuffer && sprite.projIndex>=insertion)sprite.projIndex+=added;
+ }
++// Appending a layer must also resize the parameter-buffer draw count. A stale
++// total leaves later native HUD/letterbox calls reading past their parameters.
++template<class Workload> void renumberHDCalls(Workload& workload) {
++    uint32_t index=0;
++    for(uint32_t fi=0;fi<workload.fbPairCount;++fi)for(uint32_t pi=0;pi<workload.fbPairs[fi].projectionCount;++pi) {
++        auto& projection=workload.fbPairs[fi].projections[pi];
++        for(uint32_t ci=0;ci<projection.gameCallCount;++ci)projection.gameCalls[ci].callDesc.callIndex=index++;
++    }
++    workload.gameCallCount=index;
++}
+ } }
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -11,6 +11,8 @@
+ inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{50};
+ inline std::atomic<unsigned> compatibilityMode{0};
+ inline std::atomic<bool> raymanModel{true};
++inline std::atomic<bool> planarShadows{true},planarWorld{true};
++inline std::atomic<float> planarStrength{.35f},planarSoftness{.6f};
+ inline std::atomic<bool> compatibilityRecommended{false},enhancedUnavailable{false};
+ inline bool compatibilityActive(bool enhancedAvailable=true) {return chooseCompatibility(compatibilityMode.load(),compatibilityRecommended.load(),enhancedAvailable && !enhancedUnavailable.load());}
+ inline unsigned effectiveQuality() {return compatibilityActive()?0u:effectQuality.load();}
+--- /dev/null
++++ b/src/common/rt64_hd_planar_shadow_math.h
+@@ -0,0 +1,53 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++namespace RT64 { namespace HD {
++struct ShadowPoint { float x=0,y=0,z=0,a=1; };
++inline float shadowDistanceFade(bool rayman,float distance) {
++    // Camera focus is not Rayman's position during scripted transitions.
++    return rayman?1.0f:std::clamp((20-distance)*.25f,0.0f,1.0f);
++}
++inline float shadowSide(const ShadowPoint& a,const ShadowPoint& b,const ShadowPoint& p) {
++    return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x);
++}
++inline std::vector<ShadowPoint> shadowHull(std::vector<ShadowPoint> p) {
++    std::sort(p.begin(),p.end(),[](auto a,auto b){return a.x==b.x?a.y<b.y:a.x<b.x;});
++    p.erase(std::unique(p.begin(),p.end(),[](auto a,auto b){return std::abs(a.x-b.x)<1e-5f && std::abs(a.y-b.y)<1e-5f;}),p.end());
++    if(p.size()<3)return {};
++    std::vector<ShadowPoint> h;
++    for(auto v:p){while(h.size()>1 && shadowSide(h[h.size()-2],h.back(),v)<=1e-6f)h.pop_back();h.push_back(v);}
++    const auto lower=h.size();
++    for(int i=int(p.size())-2;i>=0;--i){auto v=p[i];while(h.size()>lower && shadowSide(h[h.size()-2],h.back(),v)<=1e-6f)h.pop_back();h.push_back(v);}
++    h.pop_back();return h.size()>=3?h:std::vector<ShadowPoint>{};
++}
++inline std::vector<ShadowPoint> clipShadow(std::vector<ShadowPoint> p,std::array<ShadowPoint,3> tri) {
++    if(shadowSide(tri[0],tri[1],tri[2])<0)std::swap(tri[1],tri[2]);
++    for(int k=0;k<3 && !p.empty();++k) {
++        std::vector<ShadowPoint> q;auto a=p.back();float da=shadowSide(tri[k],tri[(k+1)%3],a);
++        for(auto b:p) {
++            float db=shadowSide(tri[k],tri[(k+1)%3],b);
++            if((da>=0)!=(db>=0)) {
++                const float t=da/(da-db);
++                q.push_back({a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t,a.a+(b.a-a.a)*t});
++            }
++            if(db>=0)q.push_back(b);a=b;da=db;
++        }
++        p=std::move(q);
++    }
++    return p;
++}
++inline bool projectShadow(const ShadowPoint& p,const std::array<ShadowPoint,3>& plane,ShadowPoint& out) {
++    const auto& a=plane[0];const auto& b=plane[1];const auto& c=plane[2];
++    const float nx=(b.y-a.y)*(c.z-a.z)-(b.z-a.z)*(c.y-a.y);
++    const float ny=(b.z-a.z)*(c.x-a.x)-(b.x-a.x)*(c.z-a.z);
++    const float nz=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
++    // Direction matches the stable world key light, directed towards the floor.
++    const float den=nx*.45f-ny*.30f-nz*.80f;
++    if(std::abs(den)<1e-7f)return false;
++    const float t=(nx*(a.x-p.x)+ny*(a.y-p.y)+nz*(a.z-p.z))/den;
++    if(t<-.025f || t>15 || !std::isfinite(t))return false;
++    out={p.x+.45f*t,p.y-.30f*t,p.z-.80f*t,p.a};return true;
++}
++} }
+--- a/src/hle/rt64_framebuffer_pair.cpp
++++ b/src/hle/rt64_framebuffer_pair.cpp
+@@ -35,6 +35,7 @@
+     void FramebufferPair::reset() {
+         hdTerrainGenerated = false;
+         hdActorGenerated = false;
++        hdPlanarGenerated = false;
+         hdProjectionValid = false; hdWorldLighting = false; hdDepthPriority=0;
+         fastPaths = {};
+         flushReason = FlushReason::None;
+--- a/src/hle/rt64_framebuffer_pair.h
++++ b/src/hle/rt64_framebuffer_pair.h
+@@ -37,6 +37,7 @@
+ 
+         bool hdTerrainGenerated = false;
+         bool hdActorGenerated = false;
++        bool hdPlanarGenerated = false;
+         bool hdProjectionValid = false, hdWorldLighting = false;
+         uint32_t hdDepthAddress = 0, hdProjectionIndex = 0, hdDepthPriority = 0;
+         hlslpp::float4x4 hdInvProjection = hlslpp::float4x4::identity();
+--- /dev/null
++++ b/src/hle/rt64_hd_planar_shadow.h
+@@ -0,0 +1,195 @@
++#pragma once
++#include "rt64_hd_actor.h"
++#include "common/rt64_hd_planar_shadow_math.h"
++#include "common/rt64_hd_composition.h"
++
++namespace RT64 { namespace HD {
++// A bounded raster decal pass. Project compact native meshes onto actual floor
++// triangles, clip to their edges, and interpolate coverage across an outer ring.
++// No ray-tracing device, BVH, readback or scene-depth reconstruction is involved.
++inline void generatePlanarShadows(Workload& workload,uint32_t nativeCount,bool debugPositions=false) {
++    if(!planarShadows.load() || planarStrength.load()<=0)return;
++    const auto began=std::chrono::steady_clock::now();
++    auto& d=workload.drawData;
++    std::unordered_map<uint16_t,std::vector<uint32_t>> native;
++    for(uint32_t i=uint32_t(workload.drawRanges.posFloats.first/3);i<nativeCount;++i)native[d.worldIndices[i]].push_back(i);
++    std::unordered_set<uint16_t> actor;bool body=false;uint16_t bodyWorld=65535;
++    auto& asset=raymanAsset();
++    for(auto& group:native)for(auto& profile:asset.profiles)if(actorProfileMatches(profile,group.second,d)) {
++        actor.insert(group.first);body|=profile.name=="body";if(profile.name=="body")bodyWorld=group.first;break;
++    }
++    if(!body)actor.clear();
++    uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),emitted=0,castersTotal=0,blobs=0,receiverCount=0,casterCount=0,cameraCount=0;
++    for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
++        auto& pair=workload.fbPairs[fi];const bool already=pair.hdPlanarGenerated;pair.hdPlanarGenerated=true;
++        Camera camera{};bool haveCamera=false;
++        if(pair.hdProjectionValid)for(auto& item:workload.physicalAddressTransformMap)
++            if(item.second==pair.hdProjectionIndex && readCamera(item.first,camera)){haveCamera=true;break;}
++        if(!haveCamera)for(uint32_t pi=0;pi<pair.projectionCount && !haveCamera;++pi) {
++            const auto& projection=pair.projections[pi];if(projection.type!=Projection::Type::Perspective)continue;
++            for(auto& item:workload.physicalAddressTransformMap)if(item.second==projection.transformsIndex && readCamera(item.first,camera)){haveCamera=true;break;}
++        }
++        uint32_t primaryTransform=pair.hdProjectionIndex;
++        if(!pair.hdProjectionValid && haveCamera)for(uint32_t pi=0;pi<pair.projectionCount;++pi) {
++            const auto& projection=pair.projections[pi];
++            if(projection.type!=Projection::Type::Perspective)continue;
++            for(auto& item:workload.physicalAddressTransformMap)if(item.second==projection.transformsIndex){Camera c;if(readCamera(item.first,c)){primaryTransform=projection.transformsIndex;break;}}
++        }
++        cameraCount+=haveCamera;
++        const uint32_t originalCount=pair.projectionCount;
++        struct Receiver {std::array<ShadowPoint,3> tri;uint16_t world,t;hlslpp::float4x4 inverse;};
++        struct Caster {uint16_t world;std::vector<ShadowPoint> points;ShadowPoint center;float distance,radius;bool rayman;};
++        std::vector<Receiver> receivers;std::unordered_map<uint16_t,std::vector<ShadowPoint>> points;
++        std::vector<std::pair<uint32_t,uint32_t>> blobCalls;
++        DrawCall source{};uint32_t insertion=0;uint16_t transform=0;
++        ShadowPoint actorAnchor{camera.player[0],camera.player[1],camera.player[2]};
++        const auto& cm=camera.view;
++        const auto view=hlslpp::float4x4(cm[0],cm[1],cm[2],cm[3],cm[4],cm[5],cm[6],cm[7],cm[8],cm[9],cm[10],cm[11],cm[12],cm[13],cm[14],cm[15]);
++        const auto invView=haveCamera?hlslpp::inverse(view):hlslpp::float4x4::identity();
++        for(uint32_t pi=0;pi<originalCount;++pi) {
++            auto& projection=pair.projections[pi];const auto t=projection.transformsIndex;
++            Camera candidate{};bool same=false;
++            for(auto& item:workload.physicalAddressTransformMap)if(item.second==t && readCamera(item.first,candidate)) {
++                same=haveCamera;for(int k=0;k<16;++k)same&=std::abs(candidate.view[k]-camera.view[k])<.001f;break;
++            }
++            const bool scene=!already && same && t==primaryTransform && projection.type==Projection::Type::Perspective;
++            float renderScale=1;
++            if(haveCamera && projection.type==Projection::Type::Perspective) {
++                const auto& pm=d.projTransforms[t];const float denominator=float(pm[2][2]+pm[2][3]);
++                if(std::abs(denominator)>1e-7f)renderScale=std::max(1.0f,std::abs(float(pm[3][2])/denominator));
++            }
++            const auto inverseScale=hlslpp::float4x4(1/renderScale,0,0,0,0,1/renderScale,0,0,0,0,1/renderScale,0,0,0,0,1);
++            std::unordered_map<uint16_t,hlslpp::float4x4> matrices;
++            const auto matrix=[&](uint16_t world)->const hlslpp::float4x4& {
++                auto it=matrices.find(world);if(it!=matrices.end())return it->second;
++                return matrices.emplace(world,hlslpp::mul(hlslpp::mul(hlslpp::mul(d.worldTransforms[world],d.viewTransforms[t]),inverseScale),invView)).first->second;
++            };
++            const auto position=[&](uint32_t i) {
++                const auto p=hlslpp::mul(hlslpp::float4(d.posFloats[i*3],d.posFloats[i*3+1],d.posFloats[i*3+2],1),matrix(d.worldIndices[i]));
++                return ShadowPoint{float(p.x),float(p.y),float(p.z),1};
++            };
++            if(scene && bodyWorld!=65535 && native.count(bodyWorld)) {
++                actorAnchor={};const auto& vertices=native.at(bodyWorld);
++                for(auto i:vertices){const auto p=position(i);actorAnchor.x+=p.x;actorAnchor.y+=p.y;actorAnchor.z+=p.z;}
++                const float count=float(vertices.size());actorAnchor.x/=count;actorAnchor.y/=count;actorAnchor.z/=count;
++            }
++            for(uint32_t ci=0;ci<projection.gameCallCount;++ci) {
++                auto& call=projection.gameCalls[ci].callDesc;
++                if(!projection.usesViewport() || call.hdGenerated)continue;
++                const auto first=cursor;cursor+=call.triangleCount*3;
++                if(!scene && !(haveCamera && !already && projection.type==Projection::Type::Perspective))continue;
++                if(scene && call.otherMode.zUpd()){source=call;transform=uint16_t(t);insertion=pi+1;}
++                bool copy=false,waterSurface=false;
++                for(uint32_t k=0;k<call.tileCount;++k){const auto& tile=d.callTiles[call.tileIndex+k];copy|=tile.tileCopyUsed;waterSurface|=tile.hdWater;}
++                if(copy || waterSurface)continue;
++                std::unordered_set<uint32_t> seen;
++                std::vector<ShadowPoint> flat;bool black=true,unlit=true;
++                for(uint32_t tr=0;tr<call.triangleCount;++tr) {
++                    std::array<ShadowPoint,3> tri;std::array<uint32_t,3> ids;
++                    bool valid=true;
++                    for(int k=0;k<3;++k) {
++                        ids[k]=d.faceIndices[first+tr*3+k];valid&=ids[k]<nativeCount;
++                        if(!valid)break;tri[k]=position(ids[k]);
++                        valid&=std::isfinite(tri[k].x)&&std::isfinite(tri[k].y)&&std::isfinite(tri[k].z);
++                    }
++                    if(!valid)continue;
++                    const auto world=d.worldIndices[ids[0]];
++                    if(d.worldIndices[ids[1]]!=world || d.worldIndices[ids[2]]!=world)continue;
++                    for(int k=0;k<3;++k)if(seen.insert(ids[k]).second) {
++                        flat.push_back(tri[k]);
++                        for(int ch=0;ch<3;++ch)black&=d.normColBytes[ids[k]*4+ch]<40;
++                        unlit&=d.lightCounts[ids[k]]==0;
++                        if(scene && (call.otherMode.zUpd() || actor.count(world)))points[world].push_back(tri[k]);
++                    }
++                    if(!scene || !call.otherMode.zUpd() || actor.count(world) || receivers.size()>=512)continue;
++                    const float cx=(tri[0].x+tri[1].x+tri[2].x)/3,cy=(tri[0].y+tri[1].y+tri[2].y)/3;
++                    if(std::hypot(cx-actorAnchor.x,cy-actorAnchor.y)>24)continue;
++                    const auto a=hlslpp::float3(tri[1].x-tri[0].x,tri[1].y-tri[0].y,tri[1].z-tri[0].z);
++                    const auto b=hlslpp::float3(tri[2].x-tri[0].x,tri[2].y-tri[0].y,tri[2].z-tri[0].z);
++                    const auto n=hlslpp::cross(a,b);const float length=std::sqrt(float(hlslpp::dot(n,n)));
++                    if(length<.006f || std::abs(float(n.z))/length<.65f)continue;
++                    receivers.push_back({tri,world,uint16_t(t),hlslpp::inverse(matrix(world))});
++                }
++                // Only remove a nearby flat black translucent decal when a real
++                // Rayman shadow was emitted. Unknown decals retain native output.
++                bool blackMaterial=black;
++                for(unsigned cycle=call.otherMode.cycleType()==G_CYC_2CYCLE?0:1;cycle<2;++cycle)for(unsigned input=0;input<4;++input) {
++                    auto value=call.colorCombiner.decodeColorInput(input,cycle!=0);
++                    if(value==interop::ColorCombiner::C_PRIMITIVE && float(call.rdpParams.primColor.x)<.1f && float(call.rdpParams.primColor.y)<.1f && float(call.rdpParams.primColor.z)<.1f)blackMaterial=true;
++                    if(value==interop::ColorCombiner::C_ENVIRONMENT && float(call.rdpParams.envColor.x)<.1f && float(call.rdpParams.envColor.y)<.1f && float(call.rdpParams.envColor.z)<.1f)blackMaterial=true;
++                }
++                if(!call.otherMode.zUpd() && unlit && blackMaterial && flat.size()>=3 && flat.size()<=32) {
++                    float lo=1e9f,hi=-1e9f,radiusToPlayer=0;for(auto p:flat){lo=std::min(lo,p.z);hi=std::max(hi,p.z);radiusToPlayer=std::max(radiusToPlayer,std::hypot(p.x-actorAnchor.x,p.y-actorAnchor.y));}
++                    if(hi-lo<.12f && radiusToPlayer<1.8f)blobCalls.emplace_back(pi,ci);
++                }
++            }
++        }
++        receiverCount+=uint32_t(receivers.size());
++        if(!haveCamera || receivers.empty() || insertion==0)continue;
++        std::vector<Caster> casters;
++        for(auto& entry:points) {
++            auto& ps=entry.second;
++            std::sort(ps.begin(),ps.end(),[](auto a,auto b){if(a.x!=b.x)return a.x<b.x;if(a.y!=b.y)return a.y<b.y;return a.z<b.z;});
++            ps.erase(std::unique(ps.begin(),ps.end(),[](auto a,auto b){return std::abs(a.x-b.x)<1e-5f && std::abs(a.y-b.y)<1e-5f && std::abs(a.z-b.z)<1e-5f;}),ps.end());
++            if(ps.size()<4 || ps.size()>2048)continue;
++            ShadowPoint lo{1e9f,1e9f,1e9f},hi{-1e9f,-1e9f,-1e9f};
++            for(auto p:ps){lo.x=std::min(lo.x,p.x);lo.y=std::min(lo.y,p.y);lo.z=std::min(lo.z,p.z);hi.x=std::max(hi.x,p.x);hi.y=std::max(hi.y,p.y);hi.z=std::max(hi.z,p.z);}
++            ShadowPoint center{(lo.x+hi.x)*.5f,(lo.y+hi.y)*.5f,(lo.z+hi.z)*.5f};
++            const float distance=std::hypot(center.x-actorAnchor.x,center.y-actorAnchor.y);const bool rayman=actor.count(entry.first)!=0;
++            if(!rayman && (!planarWorld.load() || (ps.size()<=4 && hi.z-lo.z>.15f) || hi.x-lo.x>8 || hi.y-lo.y>8 || distance>18))continue;
++            casters.push_back({entry.first,std::move(ps),center,distance,std::hypot(hi.x-lo.x,hi.y-lo.y)*.5f+(hi.z-lo.z)*.4f,rayman});
++        }
++        std::sort(casters.begin(),casters.end(),[](const auto& a,const auto& b){if(a.rayman!=b.rayman)return a.rayman>b.rayman;if(a.distance!=b.distance)return a.distance<b.distance;return a.world<b.world;});
++        const size_t limit=compatibilityActive()?24:40;if(casters.size()>limit)casters.resize(limit);
++        casterCount+=uint32_t(casters.size());
++        std::vector<uint32_t> faces;uint16_t minWorld=65535,maxWorld=0;bool raymanDrawn=false;
++        const auto append=[&](const ShadowPoint& p,const Receiver& receiver) {
++            const auto local=hlslpp::mul(hlslpp::float4(p.x,p.y,p.z+.006f,1),receiver.inverse);
++            const uint32_t index=d.vertexCount();
++            d.posFloats.insert(d.posFloats.end(),{float(local.x),float(local.y),float(local.z)});d.velFloats.insert(d.velFloats.end(),{0,0,0});
++            d.tcFloats.insert(d.tcFloats.end(),{0,0});d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
++            d.normColBytes.insert(d.normColBytes.end(),{0,0,0,uint8_t(std::clamp(p.a,0.0f,1.0f)*255)});
++            d.worldIndices.push_back(receiver.world);d.viewProjIndices.push_back(receiver.t);d.fogIndices.push_back(0);d.lightIndices.push_back(0);d.lightCounts.push_back(0);d.lookAtIndices.push_back(0);
++            if(debugPositions){const auto clip=hlslpp::mul(hlslpp::mul(hlslpp::float4(local.xyz,1),d.worldTransforms[receiver.world]),d.viewProjTransforms[receiver.t]);d.posTransformed.push_back(clip);const auto& vp=d.rspViewports[receiver.t];const float w=std::abs(float(clip.w))<1e-6f?1e-6f:float(clip.w);d.posScreen.push_back(clip.xyz/hlslpp::float3(w,-w,w)*vp.scale+vp.translate);}
++            else{d.posTransformed.emplace_back(0,0,0,1);d.posScreen.emplace_back(0,0,0);}
++            minWorld=std::min(minWorld,receiver.world);maxWorld=std::max(maxWorld,receiver.world);return index;
++        };
++        const auto polygon=[&](std::vector<ShadowPoint> p,const Receiver& receiver) {
++            p=clipShadow(std::move(p),receiver.tri);if(p.size()<3 || faces.size()>18000)return false;
++            if(std::abs(shadowSide(p[0],p[1],p[2]))<1e-8f)return false;
++            const auto first=append(p[0],receiver);uint32_t previous=append(p[1],receiver);
++            for(size_t k=2;k<p.size();++k){auto next=append(p[k],receiver);faces.insert(faces.end(),{first,previous,next});previous=next;}return true;
++        };
++        for(const auto& caster:casters)for(const auto& receiver:receivers) {
++            if(receiver.world==caster.world || faces.size()>18000)continue;
++            ShadowPoint center;if(!projectShadow(caster.center,receiver.tri,center))continue;
++            if(!caster.rayman && caster.center.z-center.z<.10f)continue;
++            float minX=1e9f,minY=1e9f,maxX=-1e9f,maxY=-1e9f;for(auto p:receiver.tri){minX=std::min(minX,p.x);minY=std::min(minY,p.y);maxX=std::max(maxX,p.x);maxY=std::max(maxY,p.y);}
++            const float radius=caster.radius+.5f;if(center.x<minX-radius || center.x>maxX+radius || center.y<minY-radius || center.y>maxY+radius)continue;
++            const float fade=shadowDistanceFade(caster.rayman,caster.distance);
++            std::vector<ShadowPoint> projected;projected.reserve(caster.points.size());
++            for(auto point:caster.points){ShadowPoint p;if(projectShadow(point,receiver.tri,p)){p.a=planarStrength.load()*.75f*fade;projected.push_back(p);}}
++            auto hull=shadowHull(std::move(projected));if(hull.size()<3)continue;
++            auto clipped=clipShadow(hull,receiver.tri);if(clipped.size()<3)continue;
++            const auto before=faces.size();polygon(hull,receiver);
++            const float softness=.02f+planarSoftness.load()*std::clamp(.09f+(caster.center.z-center.z)*.06f,.05f,.38f);
++            std::vector<ShadowPoint> outer;outer.reserve(hull.size());
++            const auto& a=receiver.tri[0];const auto& b=receiver.tri[1];const auto& c=receiver.tri[2];
++            const float nx=(b.y-a.y)*(c.z-a.z)-(b.z-a.z)*(c.y-a.y),ny=(b.z-a.z)*(c.x-a.x)-(b.x-a.x)*(c.z-a.z),nz=shadowSide(a,b,c);
++            for(auto p:hull){const float dx=p.x-center.x,dy=p.y-center.y,len=std::hypot(dx,dy);if(len>.0001f){p.x+=dx/len*softness;p.y+=dy/len*softness;}p.z=a.z-(nx*(p.x-a.x)+ny*(p.y-a.y))/nz;p.a=0;outer.push_back(p);}
++            for(size_t k=0;k<hull.size();++k){const auto j=(k+1)%hull.size();polygon({hull[k],outer[k],outer[j]},receiver);polygon({hull[k],outer[j],hull[j]},receiver);}
++            if(faces.size()>before){raymanDrawn|=caster.rayman;++castersTotal;}
++        }
++        if(faces.empty())continue;
++        if(raymanDrawn)for(auto item:blobCalls){pair.projections[item.first].gameCalls[item.second].callDesc.hdHiddenNative=true;++blobs;}
++        pair.projections.resize(std::max<size_t>(pair.projections.size(),pair.projectionCount+1));auto& projection=pair.projections[pair.projectionCount++];projection.reset();projection.type=Projection::Type::Perspective;projection.transformsIndex=transform;
++        GameCall call{};call.callDesc=source;auto& desc=call.callDesc;desc.hdGenerated=true;desc.hdHiddenNative=false;desc.triangleCount=uint32_t(faces.size()/3);desc.tileCount=desc.textureOn=desc.tileIndex=desc.loadCount=0;
++        desc.colorCombiner={0x00ffffff,0xfffe793c};desc.otherMode.H=G_CYC_1CYCLE|G_TP_PERSP|G_CD_DISABLE|G_AD_DISABLE;desc.otherMode.L=Z_CMP|IM_RD|FORCE_BL|ZMODE_XLU|0x00500000U;
++        desc.geometryMode=desc.shadingSmoothMask;desc.minWorldMatrix=minWorld;desc.maxWorldMatrix=maxWorld;desc.coverPossible=desc.coversViewport=false;desc.extendedFlags={};desc.extendedType=DrawExtendedType::None;desc.rdpParams.blendColor.w=0;
++        call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());d.faceIndices.insert(d.faceIndices.end(),faces.begin(),faces.end());projection.addGameCall(call);++pair.gameCallCount;emitted+=desc.triangleCount;
++        placeTerrainLayer(pair,workload.spriteCommands,fi,insertion,originalCount);
++    }
++    renumberHDCalls(workload);
++    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")){static auto last=began;if(began-last>std::chrono::seconds(3)){fprintf(stderr,"HD planar shadows: %u clipped triangles, %u receiver hits, %u native blobs replaced, %u cameras/%u receivers/%u casters, cpu=%.3fms\n",emitted,castersTotal,blobs,cameraCount,receiverCount,casterCount,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());last=began;}}
++}
++} }
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -30,6 +30,7 @@
+ #include "rt64_hd_grass.h"
+ #include "rt64_hd_model_research.h"
+ #include "rt64_hd_actor.h"
++#include "rt64_hd_planar_shadow.h"
+ 
+ //#define ASSERT_ON_BLENDER_EMULATION
+ #define SYNC_ON_EVERY_FB_PAIR 0
+@@ -1326,6 +1327,7 @@
+             HD::generateTerrainDetails(workload,ext.userConfig->developerMode);
+         }
+         HD::replaceRaymanModel(workload,*ext.textureCache,hdActorNativeCount,ext.userConfig->developerMode);
++        HD::generatePlanarShadows(workload,hdActorNativeCount,ext.userConfig->developerMode);
+         HD::captureModelResearch(workload);
+ 
+         // Fill out all the rendering data for the framebuffer pairs that will be uploaded.

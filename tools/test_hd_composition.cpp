@@ -23,5 +23,13 @@ int main() {
     priority=0;assert(RT64::HD::acceptsSceneDepth(80,priority));
     assert(!RT64::HD::acceptsSceneDepth(0,0));
     assert(!RT64::HD::acceptsSceneDepth(1200,1200));
+    struct Desc {unsigned callIndex=999;};struct Call {Desc callDesc;};
+    struct Projection {unsigned gameCallCount;std::vector<Call> gameCalls;};
+    struct Frame {unsigned projectionCount;std::vector<Projection> projections;};
+    struct Work {unsigned fbPairCount,gameCallCount;std::vector<Frame> fbPairs;};
+    Work work{1,2,{{2,{{2,std::vector<Call>(2)},{1,std::vector<Call>(1)}}}}};
+    RT64::HD::renumberHDCalls(work);
+    assert(work.gameCallCount==3);
+    assert(work.fbPairs[0].projections[1].gameCalls[0].callDesc.callIndex==2);
     std::puts("Composition PASS: terrain before HUD/UI; sprite references preserved; primary scene depth retained");
 }
