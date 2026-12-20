@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/rayman2-logo.png" width="420" alt="Rayman 2"></p>
-<h1 align="center">HD RECOMP · 1.0.4</h1>
-<p align="center"><a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a></p>
+<h1 align="center">HD RECOMP · 1.0.5</h1>
+<p align="center"><a href="https://recomplauncher.com/game/rayman264recomphd"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a></p>
 <p align="center"><b>SPACEFARER RETRO REMASTERS</b><br>A native PC adventure with automatic HD textures and living environments.</p>
 <p align="center"><a href="https://github.com/spacefarergames/Rayman264RecompHD/releases/latest"><img alt="Download Windows" src="https://img.shields.io/badge/DOWNLOAD-Windows_x64-f2b535?style=for-the-badge"></a></p>
 
@@ -8,13 +8,28 @@
 
 An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters © Ubisoft. Independent of Ubisoft and the upstream projects.
 
+## New in 1.0.5
+
+**1,451 HD textures + 1,451 normal maps · 282 added end-game textures · softer edges**
+
+Rayman's talking mouth uses the HD jaw rig and a separate red interior. Ly follows the native blinking material, and Uglette retains her pink colours. Facial parts are matched across native material batches; nearby Globox-family characters are checked against their own scale.
+
+The final-boss attack fix handles a missing script object without discarding the evaluator's continuation. Rayman's part shadows combine into one silhouette, and oversized level-shadow clusters are rejected. Transparent texture borders receive colour padding and a one-texel coverage treatment; replacement sampling is continuous while framebuffer COPY operations retain their original rules.
+
+Generated normal maps add subtle surface depth and restrained shine without ray tracing. **Graphics → Normal Maps, Normal Depth and Surface Shine** control the effect. Maps load asynchronously, fade with distance and apply to opaque 3D surfaces; menus, text, logos and framebuffer transitions remain flat. Generated depth estimates are artistic approximations rather than authored geometry.
+
+[Release notes](docs/release-1.0.5.md) · [Validation and limits](docs/validation-1.0.5.md) · [Open in RecompLauncher](https://recomplauncher.com/game/rayman264recomphd)
+
+![Fairy Glade with HD textures, normal maps and vegetation](docs/screenshots/fairy-glade-normal-maps-105.jpg)
+![Pink Uglette in the ending](docs/screenshots/uglette-pink-105.jpg)
+
 ## Download and play
 
-1. Get **Rayman264RecompHD-1.0.4-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
+1. Get **Rayman264RecompHD-1.0.5-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
 2. Extract the entire folder into a writable location. Run **Rayman2Recompiled.exe**.
 3. Select your own **Rayman 2: The Great Escape (USA)** ROM, then play.
 
-The Windows ZIP includes **1,169 ready-to-use HD texture replacements**, enabled on first launch. No ROM is included. Supported USA revision 1.0: `.z64`, `.n64` or `.v64` (any byte order), or a ZIP with one ROM. The normalized image is 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
+The Windows ZIP includes **1,451 ready-to-use HD textures and 1,451 normal maps**, enabled on first launch. No ROM is included. Supported USA revision 1.0: `.z64`, `.n64` or `.v64` (any byte order), or a ZIP with one ROM. The normalized image is 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
 
 Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. Bundled replacements are available immediately. Newly encountered textures use their originals while the background cache fills, then switch during play. The Microsoft C++ app-local runtime is included. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
 
@@ -23,15 +38,16 @@ Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upsca
 | Feature | Behavior |
 |---|---|
 | HD textures | Bundled pack, bounded capture queue, Lite worker and incremental replacements |
-| Translucent effects | Native soft alpha for captured lums, punch effects, flames and other intensity sprites; exact binary cutouts |
+| Translucent effects | Preserved soft fades, padded transparent colours and gently antialiased cutout edges |
 | HD characters | HD Rayman, Globox and Ly follow native animation. HD guards are temporarily disabled. Razorbeard replaces only his hat. Individual Graphics toggles |
 | 2D assets | Text, HUD, logos and stable CPU-rendered boot screens |
 | Grass | Texture colors, randomized curved blades, gentle wind, reactive bending and anchored roots |
 | Foliage | 25 reviewed turf, broadleaf and fern profiles sampled from the supplied HD pack; slow forest motes |
 | Raster shadows | Soft character/object silhouettes and nearby level geometry, broader contact shadows and AO without ray tracing |
+| Normal maps | Generated surface normals, restrained roughness/shine, distance filtering and separate Graphics controls |
 | Lighting | Stable camera-relative lighting, player-following fill, bloom, contact shadows and AO |
 | Water | Layered waves, actor-reactive ripples, filtered highlights and Fresnel environment reflections; no ray tracing |
-| Presentation | HD artwork, animated launcher, blurred panels and 1.0 branding |
+| Presentation | HD artwork, animated launcher, blurred panels and Spacefarer branding |
 | Timing/audio | Native attract-demo pacing, continuous resampling and selectable buffering |
 
 ## Screenshots
@@ -88,9 +104,9 @@ Thanks to [n64hub](https://github.com/n64hub/rayman-2-recomp), [N64Recomp](https
 
 Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). The release includes the supplied game-derived texture pack. Additional captures stay on the player's machine. [HD model attribution and CC BY 4.0 license](assets/models/ATTRIBUTION.md).
 
-The HD face uses the original animated eye materials and native facial deformation, fitted to the HD surfaces. The outer face keeps its skin atlas and the mouth cavity retains its interior textures. Both hair pieces use the source model's repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.
+The HD face uses the original animated eye materials and native facial deformation, fitted to the HD surfaces. The outer face keeps its skin atlas while a separately textured red cavity follows the source jaw hinge. Both hair pieces use the source model's repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.
 
-## New in 1.0.4
+## 1.0.4 feature history
 
 Talking-face fixes, the original guard models, HD boot logos, reactive water and broader raster shadows join the larger HD texture pack. See [release notes](docs/release-1.0.4.md), [validation](docs/validation-1.0.4.md) and [feature limits](docs/hd-materials-and-actors.md). Earlier screenshots above remain available.
 

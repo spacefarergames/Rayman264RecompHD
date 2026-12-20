@@ -99,6 +99,12 @@ def convert(glb,binding,output):
     def part_for_joint(node):
         while node not in joint_parts and node in parents:node=parents[node]
         return joint_parts.get(node,0)
+    def native_radius(part):
+        matrix=np.array(part['nativeMatrix']).reshape(4,4)
+        points=np.array(part['reference'])[:,:3]
+        points=(np.column_stack((points,np.ones(len(points))))@matrix)[:,:3]
+        return max(float(np.linalg.norm(points-points.mean(0),axis=1).max()),1e-8)
+    native_body_radius=native_radius(parts[0]) if 'nativeMatrix' in parts[0] else 0
     native_part_triangles=0
     buckets=[{} for _ in parts];images=[];material_images={};pixel_images={};output.mkdir(parents=True,exist_ok=True)
     def image_for(material_id):
@@ -162,7 +168,7 @@ def convert(glb,binding,output):
                 if override is not None:part=next(i for i,p in enumerate(parts) if p["name"]==override)
                 if parts[part]['name'] in binding.get('nativeParts',[]):
                     native_part_triangles+=1;continue
-                native_material=bool(parts[part].get('nativeMouthDrawVertices') and max(face_influences[i] for i in tri)>.15 and sum(outer_skin[i] for i in tri)>=2)
+                native_material=bool(parts[part].get('nativeMouthDrawVertices') and max(face_influences[i] for i in tri)>.15 and sum(outer_skin[i] for i in tri)>=2) or node['mesh'] in parts[part].get('nativeEyeMeshes',[])
                 bucket=buckets[part].setdefault((material_id,native_material),dict(texture=-1 if native_material else texture,sourceMesh=node['mesh'],nativeMaterial=native_material,nativeDrawVertices=parts[part].get('nativeMouthDrawVertices',0) if native_material else 0,color=[1,1,1,factor[3]],vertices=[],indices=[],lookup={}))
                 for vi in tri:
                     key=(node_index,node['mesh'],primitive['attributes']['POSITION'],vi)
@@ -197,7 +203,7 @@ def convert(glb,binding,output):
                 point=(np.array(vertex['position'])[list(permutation)]*sign-low)*scale+native_low
                 normal=np.array(vertex['normal'])[list(permutation)]*sign/scale
                 normal/=max(np.linalg.norm(normal),1e-8)
-                if section.get('nativeMaterial'):
+                if section.get('nativeMaterial') and part.get('nativeMouthFaces'):
                     j,w=native_surface_weights(point,reference,part['nativeMouthFaces']);j=np.array(j);w=np.array(w)
                 else:
                     distances=((ref[candidates,:3]-point)**2).sum(1);nearest=np.argsort(distances)[:4];j=candidates[nearest];inv=1/np.maximum(distances[nearest],1);w=inv/inv.sum()
@@ -206,6 +212,7 @@ def convert(glb,binding,output):
         if 'maxVertices' in part:profile['maxVertices']=part['maxVertices']
         if 'nativeRetainedDrawVertices' in part:profile['nativeRetainedDrawVertices']=part['nativeRetainedDrawVertices']
         if 'commonAnchorMaxZ' in part:profile['commonAnchorMaxZ']=part['commonAnchorMaxZ']
+        if native_body_radius:profile['nativeRadiusRatio']=native_radius(part)/native_body_radius
         result['profiles'].append(profile)
         print(binding['id'],part['name'],len(reference),'native vertices',sum(len(s['indices'])//3 for s in sections),'HD triangles','fit',round(score,4),'axes',permutation,sign.tolist(),flush=True)
     if len(images)>32:raise ValueError('Model needs too many material images')

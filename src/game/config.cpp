@@ -37,6 +37,9 @@ static void apply_hd_options() {
     RT64::HD::leafDensity = float(std::get<double>(config.get_option_value("hd_leaf_density"))) / 100.0f;
     RT64::HD::water = std::get<bool>(config.get_option_value("hd_water"));
     RT64::HD::waterReactive = std::get<bool>(config.get_option_value("hd_water_reactive"));
+    RT64::HD::normalMaps = std::get<bool>(config.get_option_value("hd_normal_maps"));
+    RT64::HD::normalStrength = float(std::get<double>(config.get_option_value("hd_normal_strength"))) / 100.0f;
+    RT64::HD::surfaceShine = float(std::get<double>(config.get_option_value("hd_surface_shine"))) / 100.0f;
     RT64::HD::textureRelief = float(std::get<double>(config.get_option_value("hd_texture_relief"))) / 100.0f;
     RT64::HD::waterMotion = float(std::get<double>(config.get_option_value("hd_water_motion"))) / 100.0f;
     RT64::HD::waterStrength = float(std::get<double>(config.get_option_value("hd_water_strength"))) / 100.0f;
@@ -89,6 +92,9 @@ void r2::init_config() {
     graphics.add_enum_option("hd_effect_quality", "HD Effects Quality", "Balanced reduces bloom and shadow sampling. Performance lowers GPU cost further. High uses more samples.", effects, uint32_t(1));
     graphics.add_bool_option("hd_leaves", "Procedural Leaves", "Add small animated leaf clusters to reviewed leafy side surfaces. Roots follow the native mesh transform.", true);
     graphics.add_percent_number_option("hd_leaf_density", "Leaf Density", "Amount of bounded procedural leaf detail on leafy side surfaces.", 35.0);
+    graphics.add_bool_option("hd_normal_maps", "Normal Maps", "Use generated normal maps on opaque 3D surfaces, without ray tracing. Maps load in the background.", true);
+    graphics.add_percent_number_option("hd_normal_strength", "Normal Depth", "Strength of the texture's estimated bumps and recesses. Zero keeps the original surface shading.", 25.0);
+    graphics.add_percent_number_option("hd_surface_shine", "Surface Shine", "A restrained moving highlight on normal-mapped surfaces. Zero disables the shine.", 12.0);
     graphics.add_percent_number_option("hd_texture_relief", "Level Texture Depth", "Subtle texture-derived surface shading on opaque level meshes. This adds perceived detail without tessellation or ray tracing. Zero restores original materials.", 25.0);
     graphics.add_percent_number_option("hd_water_motion", "Water Motion", "Speed of layered surface ripples. Zero freezes the added ripple motion without changing the game simulation.", 35.0);
     graphics.add_bool_option("hd_water_reactive", "Reactive Water Ripples", "Ripples respond to Rayman at water surfaces. Disable to keep ambient waves only. Works without ray tracing.", true);
@@ -106,7 +112,7 @@ void r2::init_config() {
         {0, "AfterPlay", "After play"}, {1, "Background", "Background"}, {2, "Fast", "Fast"}
     };
     graphics.add_enum_option("hd_upscale_budget", "Upscayl GPU Budget", "Background uses small throttled batches so completed textures become visible during play. Fast finishes the queue sooner but competes more with rendering. After play saves GPU work until the game closes. Upscayl Lite is used in every mode.", budgets, uint32_t(1));
-    for (const auto* id : {"hd_globox_model", "hd_henchman_model", "hd_razorbeard_model", "hd_ly_model", "hd_texture_relief", "hd_water_motion", "hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_reactive", "hd_water_strength", "hd_framebuffers"}) {
+    for (const auto* id : {"hd_normal_maps", "hd_normal_strength", "hd_surface_shine", "hd_globox_model", "hd_henchman_model", "hd_razorbeard_model", "hd_ly_model", "hd_texture_relief", "hd_water_motion", "hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_reactive", "hd_water_strength", "hd_framebuffers"}) {
         graphics.add_option_change_callback(id, [](auto, auto, recomp::config::OptionChangeContext context) {
             if (context == recomp::config::OptionChangeContext::Permanent) apply_hd_options();
         });

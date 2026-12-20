@@ -62,4 +62,9 @@ class ActorPackTests(unittest.TestCase):
   self.assertEqual(len(parts['arm_left']['reference']),26)
   self.assertEqual(len(parts['hand_left']['reference']),24)
   model=json.loads((ROOT/'assets/models/henchman/model.r2hd.json').read_text());hips=next(p for p in model['profiles'] if p['name']=='hips');self.assertGreater(sum(len(s['indices'])//3 for s in hips['sections'] if s['sourceMesh']==7),500)
+ def test_ly_eyes_follow_native_material_without_replacing_head_on_blinks(self):
+  model=json.loads((ROOT/'assets/models/ly/model.r2hd.json').read_text());head=next(p for p in model['profiles'] if p['name']=='head')
+  self.assertEqual([s['sourceMesh'] for s in head['sections'] if s.get('nativeMaterial')],[6,7])
+  self.assertFalse(any(s['sourceMesh'] in [8,9] for s in head['sections']))
+  self.assertTrue(all(head['uvMask'][:38]));self.assertFalse(any(head['uvMask'][38:]));self.assertEqual(head['maxVertices'],160)
 if __name__=='__main__':unittest.main()

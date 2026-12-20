@@ -884,6 +884,64 @@
       "defaults": {
         "hd_water_reactive": "true"
       }
+    },
+    {
+      "id": "hd_normal_maps",
+      "label": "Normal Maps",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_normal_maps": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_normal_maps": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_normal_maps": "true"
+      },
+      "help": "Generated bump detail on opaque 3D surfaces without ray tracing."
+    },
+    {
+      "id": "hd_normal_strength",
+      "label": "Normal Depth",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_normal_strength",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_normal_strength": "25"
+      },
+      "help": "Strength of the estimated texture bumps and recesses."
+    },
+    {
+      "id": "hd_surface_shine",
+      "label": "Surface Shine",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "slider": {
+        "key": "hd_surface_shine",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "hd_surface_shine": "12"
+      },
+      "help": "Small moving highlights on normal-mapped surfaces."
     }
   ],
   "saves": [

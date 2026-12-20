@@ -187,3 +187,7 @@ cannot run RT64 itself, nor a CPU inference backend for Upscayl.
 HD Rayman defaults to enabled. Soft Planar Shadows projects bounded compact native meshes along a stable key-light direction onto visible ground triangles. Projected hulls are clipped at real triangle boundaries; an outer coverage ring feathers their edges. Receiver-local coordinates keep decals attached as the camera moves. Object and Geometry Shadows includes nearby compact opaque meshes, not an entire global shadow map. Budgets and distance fades limit work. Unrecognized native shadow decals stay as a fallback.
 
 Under RecompLauncher, `RECOMPLAUNCHER_DATA` takes priority over portable mode. Saves/settings/logs use that directory; new texture jobs use its `cache/hd`, and the installed `hd/pack` remains a read-only baseline below generated replacements and explicit mods. The worker skips AI jobs already covered by that baseline. Standalone uses its existing HD cache location.
+
+## Normal maps (1.0.5)
+
+The bundle contains 1,451 colour textures and 1,451 generated normal maps. Normal Maps, Normal Depth and Surface Shine are in Graphics. Defaults are on, 25% depth and 12% shine. Opaque 3D surfaces receive bounded tangent-space shading; menus, logos, text, translucent effects and framebuffer transitions are excluded. Maps are luminance-derived approximations, capped at 256 pixels and asynchronously cached. New Upscayl Lite outputs receive maps automatically; no extra AI model or ray tracing is needed. Disable Normal Maps to use the previous relief path.

@@ -297,3 +297,22 @@ text = "if (ctx->r4 == 0) return;"
 func = "func_800A0034"
 before_vram = 0x800A0044
 text = "{ void r2_pace_demo(uint8_t*); r2_pace_demo(rdram); }"
+
+
+# A script object query can return NoPerso (NULL metadata), including the final
+# boss attack path. Keep the evaluator's continuation value in v0 and return a
+# NULL object through a2 rather than dereferencing metadata +4. Restore only
+# this function's own frame, as its ordinary epilogue does.
+[[patches.hook]]
+func = "func_80055650"
+before_vram = 0x80055670
+text = """
+if (ctx->r3 == 0) {
+    MEM_W(0, ctx->r17) = 0;
+    ctx->r31 = MEM_W(ctx->r29, 0x28);
+    ctx->r17 = MEM_W(ctx->r29, 0x24);
+    ctx->r16 = MEM_W(ctx->r29, 0x20);
+    ctx->r29 = ADD32(ctx->r29, 0x30);
+    return;
+}
+"""

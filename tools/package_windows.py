@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def package(runtime, executable, pack, output, version="1.0.4"):
+def package(runtime, executable, pack, output, version="1.0.5"):
     if output.exists():
         raise ValueError("Use a new output folder")
     for name in ['msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
@@ -37,6 +37,8 @@ def package(runtime, executable, pack, output, version="1.0.4"):
         if embedded:
             raise ValueError("Refusing to package a private executable containing a ROM")
     manifest = json.loads((pack / "rt64.json").read_text())
+    colour_count=sum(not e["path"].startswith("normals/") for e in manifest["textures"])
+    normal_count=len(manifest["textures"])-colour_count
     for entry in manifest["textures"]:
         path = Path(entry["path"])
         if path.is_absolute() or ".." in path.parts or not (pack/path).is_file():
@@ -75,14 +77,14 @@ def package(runtime, executable, pack, output, version="1.0.4"):
     graphics = json.loads((defaults/"graphics.json").read_text())
     graphics.update(rr_option="Manual", rr_manual_value=60, hd_rayman_model=True, hd_compatibility="Auto", hd_upscale_budget="Background",
                     hd_planar_shadows=True, hd_planar_world=True, hd_planar_strength=35, hd_planar_softness=60,
-                    hd_globox_model=True,hd_henchman_model=False,hd_razorbeard_model=True,hd_ly_model=True,hd_water=True,hd_water_reactive=True,hd_water_strength=35,hd_water_motion=35,hd_texture_relief=25,hd_framebuffers=True)
+                    hd_globox_model=True,hd_henchman_model=False,hd_razorbeard_model=True,hd_ly_model=True,hd_normal_maps=True,hd_normal_strength=25,hd_surface_shine=12,hd_water=True,hd_water_reactive=True,hd_water_strength=35,hd_water_motion=35,hd_texture_relief=25,hd_framebuffers=True)
     (defaults/"graphics.json").write_text(json.dumps(graphics, indent=2)+"\n")
     (destination/"Launch HD.cmd").write_text('@echo off\ncd /d "%~dp0"\n"%~dp0Rayman2Recompiled.exe" %*\n')
     (destination/"START HERE.txt").write_text(
         f"Rayman 2 HD Recomp {version} - Spacefarer Retro Remasters\n\n"
         "Extract the entire ZIP into a writable folder and run Rayman2Recompiled.exe.\n"
         "Import your own Rayman 2 USA revision 1.0 ROM (.z64, .n64, .v64 or ZIP).\n"
-        f"No ROM is included. {len(manifest['textures']):,} HD replacements and Upscayl Lite are bundled.\n"
+        f"No ROM is included. {colour_count:,} HD replacements and {normal_count:,} normal maps and Upscayl Lite are bundled.\n"
         "HD Rayman is on by default. Graphics includes a toggle and soft planar shadows.\n"
         "Background upscaling shows originals until new replacements finish.\n"
         "Auto GPU Compatibility and Balanced effects are the defaults; new AI jobs need Vulkan.\n\n"
@@ -112,7 +114,7 @@ def package(runtime, executable, pack, output, version="1.0.4"):
         for path in sorted(destination.rglob('*')):
             if path.is_file():
                 zip_file.write(path, path.relative_to(output))
-    print(f"Packaged {len(manifest['textures'])} replacements, Lite only: {archive}")
+    print(f"Packaged {colour_count} colour replacements / {normal_count} normal maps, Lite only: {archive}")
     return archive
 
 
@@ -120,6 +122,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['runtime', 'executable', 'pack', 'output']:
         parser.add_argument('--'+name, type=Path, required=True)
-    parser.add_argument("--version",default="1.0.4")
+    parser.add_argument("--version",default="1.0.5")
     args = parser.parse_args()
     package(args.runtime, args.executable, args.pack, args.output,args.version)

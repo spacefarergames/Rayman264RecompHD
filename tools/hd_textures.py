@@ -1,6 +1,7 @@
 """Incremental RT64 texture capture -> Upscayl -> live replacement pack (stdlib only)."""
 import argparse
 import hashlib
+import math
 import json
 import os
 from pathlib import Path
@@ -228,6 +229,100 @@ def preserve_alpha(source, output, soft=False):
     write_png(output, width, height, pixels)
 
 
+def clean_alpha_pixels(width, height, pixels):
+    """Pad transparent RGB and antialias binary cutouts within one HD texel.
+
+    This never blurs opaque texture interiors or existing translucent fades.
+    The symmetric coverage kernel preserves the contour's centre and thin lines.
+    """
+    alpha=bytes(pixels[3::4])
+    if not alpha or min(alpha)==255 or max(alpha)==0:
+        return False
+    def adjacent(i):
+        x=i%width
+        if x:yield i-1
+        if x+1<width:yield i+1
+        if i>=width:yield i-width
+        if i+width<len(alpha):yield i+width
+    boundary=[i for i,a in enumerate(alpha) if a and any(alpha[j]==0 for j in adjacent(i))]
+    occupied=bytearray(1 if a else 0 for a in alpha)
+    frontier=boundary
+    for _ in range(2):
+        following=[]
+        for i in frontier:
+            for j in adjacent(i):
+                if not occupied[j]:
+                    occupied[j]=1;pixels[j*4:j*4+3]=pixels[i*4:i*4+3];following.append(j)
+        frontier=following
+    if all(a in (0,255) for a in alpha):
+        edge=set(boundary)
+        for i in boundary:edge.update(adjacent(i))
+        for i in edge:
+            neighbors=list(adjacent(i))
+            value=alpha[i]*(10-len(neighbors))+sum(alpha[j] for j in neighbors)
+            pixels[i*4+3]=(value+5)//10
+    return bool(boundary)
+
+
+def clean_replacement_edges(path):
+    width,height,pixels=read_png_rgba(path)
+    if clean_alpha_pixels(width,height,pixels):
+        write_png(path,width,height,pixels)
+        return True
+    return False
+
+
+NORMAL_HASH_XOR = 0x4e4f524d414c0000
+
+
+def normal_map_hash(key):
+    return f"{int(key,16)^NORMAL_HASH_XOR:016x}"
+
+
+def normal_map_pixels(width, height, pixels, limit=256):
+    """RGB tangent normals plus roughness, from a low-pass luminance height field."""
+    factor=max(1,(max(width,height)+limit-1)//limit)
+    ow,oh=max(1,width//factor),max(1,height//factor)
+    try:
+        import numpy as np
+    except ImportError:
+        np=None
+    if np is not None:
+        rgba=np.frombuffer(pixels,dtype=np.uint8).reshape(height,width,4)
+        xs=np.minimum(width-1,((np.arange(ow)+.5)*width/ow).astype(int))
+        ys=np.minimum(height-1,((np.arange(oh)+.5)*height/oh).astype(int))
+        sample=rgba[ys[:,None],xs[None,:]].astype(np.float32)
+        h=(sample[:,:,0]*54+sample[:,:,1]*183+sample[:,:,2]*19)/256/255
+        h=(np.roll(h,1,1)+2*h+np.roll(h,-1,1))/4
+        h=(np.roll(h,1,0)+2*h+np.roll(h,-1,0))/4
+        dx=(np.roll(h,-1,1)-np.roll(h,1,1))*1.5
+        dy=(np.roll(h,-1,0)-np.roll(h,1,0))*1.5
+        inv=1/np.sqrt(dx*dx+dy*dy+1)
+        out=np.empty((oh,ow,4),dtype=np.uint8)
+        for k,n in enumerate((-dx*inv,-dy*inv,inv)):out[:,:,k]=np.rint((n*.5+.5)*255).clip(0,255).astype(np.uint8)
+        out[:,:,3]=np.rint(190+np.minimum(50,(np.abs(dx)+np.abs(dy))*255)).astype(np.uint8)
+        out[sample[:,:,3]<240]=[128,128,255,255]
+        return ow,oh,out.tobytes()
+    h=[];alpha=[]
+    for y in range(oh):
+        sy=min(height-1,int((y+.5)*height/oh))
+        for x in range(ow):
+            sx=min(width-1,int((x+.5)*width/ow));i=(sy*width+sx)*4
+            r,g,b,a=pixels[i:i+4];h.append((r*54+g*183+b*19)/256/255);alpha.append(a)
+    h=[(h[y*ow+(x-1)%ow]+2*h[y*ow+x]+h[y*ow+(x+1)%ow])/4 for y in range(oh) for x in range(ow)]
+    h=[(h[((y-1)%oh)*ow+x]+2*h[y*ow+x]+h[((y+1)%oh)*ow+x])/4 for y in range(oh) for x in range(ow)]
+    out=bytearray(ow*oh*4)
+    for y in range(oh):
+        for x in range(ow):
+            i=y*ow+x
+            if alpha[i]<240:out[i*4:i*4+4]=bytes([128,128,255,255]);continue
+            dx=(h[y*ow+(x+1)%ow]-h[y*ow+(x-1)%ow])*1.5
+            dy=(h[((y+1)%oh)*ow+x]-h[((y-1)%oh)*ow+x])*1.5
+            inv=1/math.sqrt(dx*dx+dy*dy+1)
+            out[i*4:i*4+4]=bytes([round((-dx*inv*.5+.5)*255),round((-dy*inv*.5+.5)*255),round((inv*.5+.5)*255),round(190+min(50,(abs(dx)+abs(dy))*255))])
+    return ow,oh,out
+
+
 def png_size(path):
     data = path.read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR" or data[-8:] != b"IEND\xaeB`\x82":
@@ -335,6 +430,23 @@ class Worker:
     def background_paused(self):
         return self.is_playing() and self.performance().get("cooldown_ms",0)>0
 
+    def ensure_normal(self, key, previous):
+        normal_key=normal_map_hash(key)
+        normal=self.state.get(normal_key,{})
+        if normal.get("path") and (self.pack/normal["path"]).is_file():return False
+        if not previous.get("path"):return False
+        source=self.pack/previous["path"]
+        if not source.is_file():return False
+        width,height=png_size(source)
+        if self.is_playing() and width*height>512*512:return False
+        fingerprint=hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+        relative=f"normals/{key}.{fingerprint}.n1.png";target=self.pack/relative;target.parent.mkdir(exist_ok=True)
+        w,h,pixels=normal_map_pixels(*read_png_rgba(source))
+        temporary=target.with_suffix(".pending.png");write_png(temporary,w,h,pixels);os.replace(temporary,target)
+        self.state[normal_key]={"path":relative,"prebuilt":True,"alphaPolicy":2}
+        atomic_json(self.state_path,self.state);self.publish()
+        return True
+
     def scan(self, force=False):
         if (self.is_playing() and self.budget() == 0) or self.background_paused():
             return False
@@ -367,6 +479,7 @@ class Worker:
                 self.retry[base] = time.monotonic() + 60
         cpu_images = {meta.name[:-11] + ".png" for meta in self.dump.glob("*.v5.frame.json")}
         pending = []
+        normal_changed=False
         for source in sorted(self.dump.glob("*.png")):
             match = NAME.fullmatch(source.name)
             if not match or (not force and time.time() - source.stat().st_mtime < 0.15):
@@ -387,6 +500,9 @@ class Worker:
                     fingerprint = hashlib.sha256(source.read_bytes() + self.model_key.encode()).hexdigest()
                     self.fingerprints[key]=(signature,width,height,fingerprint)
                 previous = self.state.get(key, {})
+                if previous.get("path") and self.ensure_normal(key,previous):
+                    normal_changed=True
+                    if self.is_playing():return True
                 if previous.get("prebuilt") and (self.pack/previous["path"]).is_file():
                     continue
                 if previous.get("fingerprint") == fingerprint and (self.pack / previous["path"]).exists():
@@ -395,6 +511,7 @@ class Worker:
                         target = self.pack / relative
                         shutil.copyfile(self.pack / previous["path"], target)
                         preserve_alpha(source, target, soft=soft_alpha_source(source))
+                        clean_replacement_edges(target)
                         self.state[key] = {"fingerprint": fingerprint, "path": relative, "alphaPolicy": 2}
                         atomic_json(self.state_path, self.state)
                         self.publish()
@@ -408,7 +525,7 @@ class Worker:
                 print(f"HD: {source.name}: {error}", flush=True)
                 self.retry[key] = time.monotonic() + 60
         pending.sort(key=lambda item: (item[0].name not in cpu_images, item[0].name))
-        changed = False
+        changed = normal_changed
         # Amortize Vulkan/model startup across small batches while publishing during play.
         batch_size = 1 if self.is_playing() else 16
         for begin in range(0, len(pending), batch_size):
@@ -442,6 +559,13 @@ class Worker:
                         if png_size(temp) != (width * 4, height * 4):
                             raise ValueError("Upscayl returned the wrong dimensions")
                         preserve_alpha(source, temp, soft=soft_alpha_source(source))
+                        clean_replacement_edges(temp)
+                        nw,nh,normal=normal_map_pixels(*read_png_rgba(temp))
+                        normal_key=normal_map_hash(key);normal_relative=f"normals/{key}.{fingerprint}.n1.png"
+                        normal_target=self.pack/normal_relative;normal_target.parent.mkdir(exist_ok=True)
+                        write_png(normal_target,nw,nh,normal)
+                        self.state[normal_key]={"path":normal_relative,"prebuilt":True,"alphaPolicy":2}
+
                         relative = f"textures/{key}.{fingerprint[:16]}.alpha2.png"
                         temp.replace(self.pack / relative)
                         self.state[key] = {"fingerprint": fingerprint, "path": relative, "alphaPolicy": 2}

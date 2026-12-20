@@ -1,0 +1,287 @@
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -8,7 +8,8 @@
+ #include <unordered_map>
+ namespace RT64 { namespace HD {
+ inline std::atomic<float> bloom{0.20f}, lighting{0.30f}, shadows{0.35f}, ao{0.30f}, waterStrength{0.35f};
+-inline std::atomic<float> textureRelief{.25f},waterMotion{.35f};
++inline std::atomic<float> textureRelief{.25f},waterMotion{.35f},normalStrength{.25f},surfaceShine{.12f};
++inline std::atomic<bool> normalMaps{true};
+ inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{80};
+ inline std::atomic<unsigned> compatibilityMode{0};
+ inline std::atomic<float> terrainCpuMs{0},actorCpuMs{0};
+--- /dev/null
++++ b/src/common/rt64_hd_normal_maps.h
+@@ -0,0 +1,15 @@
++#pragma once
++#include <array>
++#include <cmath>
++#include <cstdint>
++namespace RT64 { namespace HD {
++constexpr uint64_t NormalMapNamespace=0x4e4f524d414c0000ULL;
++inline uint64_t normalMapHash(uint64_t hash){return hash^NormalMapNamespace;}
++struct NormalProjection {std::array<float,5> values{};bool valid=false;};
++inline NormalProjection normalProjection(float xx,float yy,float zx,float zy,float zw,float sx,float sy,float tx,float ty) {
++    NormalProjection p;
++    if(std::abs(xx*sx)<1e-7f||std::abs(yy*sy)<1e-7f||std::abs(zw)<1e-7f)return p;
++    p.values={1/(xx*sx),1/(yy*sy),1/zw,tx+sx*zx/zw,ty+sy*zy/zw};
++    p.valid=true;for(float v:p.values)p.valid&=std::isfinite(v);return p;
++}
++} }
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -1,3 +1,4 @@
++#include "common/rt64_hd_normal_maps.h"
+ //
+ // RT64
+ //
+@@ -1286,7 +1287,7 @@
+         }
+ 
+         const uint32_t hdActorNativeCount=workload.drawData.vertexCount();
+-        if (HD::grass.load() || HD::particles.load() || HD::leaves.load() || HD::water.load() || HD::globoxModel.load() || HD::lyModel.load()) {
++        if (HD::grass.load() || HD::particles.load() || HD::leaves.load() || HD::water.load() || HD::globoxModel.load() || HD::lyModel.load() || HD::normalMaps.load()) {
+             // Texture uploads happen later, after GPU framebuffer dependencies. Replay only the
+             // CPU TMEM loads to identify reviewed CI4 turf without changing upload hashes or state.
+             std::array<uint8_t, RDP_TMEM_BYTES> savedTMEM;
+@@ -1314,7 +1315,7 @@
+                             tile.hdPinkActor=HD::actorPinkTexture(reinterpret_cast<const uint8_t*>(rdp->TMEM),tile.loadTile.fmt,tile.loadTile.siz,tile.loadTile.line,tile.loadTile.tmem,tile.loadTile.palette,tile.sampleWidth,tile.sampleHeight);
+                             if(call.triangleCount<=16)tile.hdMouthOpen=HD::actorTextureMouthOpen(reinterpret_cast<const uint8_t*>(rdp->TMEM),tile.loadTile.fmt,tile.loadTile.siz,tile.loadTile.line,tile.loadTile.tmem,tile.loadTile.palette,tile.sampleWidth,tile.sampleHeight);
+                             const bool waterI4=tile.loadTile.fmt==G_IM_FMT_I && tile.loadTile.siz==G_IM_SIZ_4b;
+-                            if((!ci4 && !waterI4 && !(HD::water.load() && tile.loadTile.fmt!=G_IM_FMT_YUV && tile.sampleWidth>=8 && tile.sampleHeight>=8)) || tile.rawTMEM || !tile.sampleWidth || !tile.sampleHeight)continue;
++                            if((!ci4 && !waterI4 && !((HD::water.load() || HD::normalMaps.load()) && tile.loadTile.fmt!=G_IM_FMT_YUV && tile.sampleWidth>=8 && tile.sampleHeight>=8)) || tile.rawTMEM || !tile.sampleWidth || !tile.sampleHeight)continue;
+                             const uint16_t width=tile.sampleWidth,height=tile.sampleHeight;
+                             const auto hash = TMEMHasher::hash(reinterpret_cast<const uint8_t*>(rdp->TMEM), tile.loadTile, width, height, tile.tlut, TMEMHasher::CurrentHashVersion);
+                             tile.hdTurf = HD::turfTexture(hash);
+@@ -1575,12 +1576,45 @@
+                             }
+                         }
+                     }
+-                    else if(HD::textureRelief.load()>0 && proj.type==Projection::Type::Perspective && !callDesc.hdGenerated && !callDesc.hdHiddenNative && callDesc.triangleCount>0 && callDesc.tileCount>0 && callDesc.otherMode.zUpd() && !callDesc.otherMode.forceBlend()) {
+-                        bool safe=true;for(uint32_t ti=0;ti<callDesc.tileCount;++ti)safe&=!workload.drawData.callTiles[callDesc.tileIndex+ti].tileCopyUsed;
++                    else if((HD::textureRelief.load()>0 || HD::normalMaps.load()) && callDesc.otherMode.zSource()!=G_ZS_PRIM && proj.type==Projection::Type::Perspective && !callDesc.hdGenerated && !callDesc.hdHiddenNative && callDesc.triangleCount>0 && callDesc.tileCount>0 && callDesc.otherMode.zUpd() && !callDesc.otherMode.forceBlend()) {
++                        bool safe=true;
++                        for(uint32_t ti=0;ti<callDesc.tileCount;++ti) {
++                            const auto& tile=workload.drawData.callTiles[callDesc.tileIndex+ti];
++                            safe&=!tile.tileCopyUsed && tile.loadTile.fmt!=G_IM_FMT_YUV;
++                        }
+                         const auto vertex=workload.drawData.faceIndices[meshDesc.faceIndicesStart];
+                         const auto world=workload.drawData.worldIndices[vertex];
+-                        if(safe && hdNativeWorldSizes[world]>=256) {
+-                            rdpParams.convertKPad[0]=0x524c4631;rdpParams.convertKPad[1]=int(HD::textureRelief.load()*1000);
++                        if(safe && hdNativeWorldSizes[world]>=8) {
++                            if(HD::textureRelief.load()>0){rdpParams.convertKPad[0]=0x524c4631;rdpParams.convertKPad[1]=int(HD::textureRelief.load()*1000);}
++                            bool unused=true;
++                            for(unsigned cycle=callDesc.otherMode.cycleType()==G_CYC_2CYCLE?0:1;cycle<2;++cycle)for(unsigned input=0;input<4;++input) {
++                                const auto value=callDesc.colorCombiner.decodeColorInput(input,cycle!=0);
++                                unused&=value!=interop::ColorCombiner::C_KEY_CENTER && value!=interop::ColorCombiner::C_KEY_SCALE && value!=interop::ColorCombiner::C_K4 && value!=interop::ColorCombiner::C_K5;
++                            }
++                            const auto& tile=workload.drawData.callTiles[callDesc.tileIndex];
++                            if(HD::normalMaps.load() && HD::textures.load() && unused && tile.hdTurfHash && (HD::normalStrength.load()>0||HD::surfaceShine.load()>0)) {
++                                const auto& pm=workload.drawData.projTransforms[proj.transformsIndex];const auto& vp=workload.drawData.rspViewports[proj.transformsIndex];
++                                const auto projection=HD::normalProjection(float(pm[0][0]),float(pm[1][1]),float(pm[2][0]),float(pm[2][1]),float(pm[2][3]),float(vp.scale.x),float(vp.scale.y),float(vp.translate.x),float(vp.translate.y));
++                                if(projection.valid) {
++                                    const auto hash=HD::normalMapHash(tile.hdTurfHash);
++                                    textureManager.uploadEmpty(this,ext.textureCache,workloadCounter,tile.sampleWidth,tile.sampleHeight,hash);
++                                    uint32_t normalIndex=0;interop::float2 scale;interop::float3 dimensions;bool replaced=false,mipmaps=false,shifted=false;
++                                    if(ext.textureCache->useTexture(hash,workload.submissionFrame,normalIndex,scale,dimensions,replaced,mipmaps,shifted) && replaced && normalIndex<8192) {
++                                        rdpParams.convertKPad[0]=0x4e524d31;
++                                        rdpParams.convertKPad[1]=int(HD::normalStrength.load()*1000)|(int(HD::surfaceShine.load()*1000)<<16);
++                                        for(unsigned k=0;k<5;++k)std::memcpy(&rdpParams.convertK[k],&projection.values[k],sizeof(float));
++                                        rdpParams.keyCenter={float(tile.sampleWidth),float(tile.sampleHeight),float(normalIndex)};
++                                        rdpParams.keyCenterPad=std::max(float(dimensions.x),float(dimensions.y));
++                                        hlslpp::float3 light(-.45f,.30f,.80f);HD::Camera camera{};
++                                        for(const auto& item:workload.physicalAddressTransformMap)if(item.second==proj.transformsIndex && HD::readCamera(item.first,camera)) {
++                                            const auto& m=camera.view;auto view=hlslpp::float4x4(m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15]);
++                                            light=hlslpp::mul(hlslpp::float4(light,0),view).xyz;break;
++                                        }
++                                        light/=std::max(.00001f,std::sqrt(float(hlslpp::dot(light,light))));rdpParams.keyScale={float(light.x),float(light.y),float(light.z)};
++                                        static bool noted=false;if(!noted&&std::getenv("RAYMAN2_HD_DIAGNOSTICS")){fprintf(stderr,"HD normal maps: asynchronous tangent-space map and surface shine active\n");noted=true;}
++                                    }
++                                }
++                            }
+                         }
+                     }
+                     if ((callDesc.otherMode.alphaCompare() == G_AC_THRESHOLD) && callDesc.otherMode.alphaCvgSel() &&
+--- a/src/render/rt64_raster_shader.cpp
++++ b/src/render/rt64_raster_shader.cpp
+@@ -381,7 +381,7 @@
+         vss << std::string_view(RenderParamsText, sizeof(RenderParamsText));
+         vss << "RenderParams getRenderParams() {" + renderParamsCode + "; return rp; }";
+         vss <<
+-            "void RasterVS(const RenderParams, in float4, in float2, in float4, out float4, out float2, out float4, out float4);"
++            "void RasterVS(const RenderParams, in float4, in float2, in float4, out float4, out float2, out float3, out float4, out float4);"
+             "[shader(\"vertex\")]"
+             "void VSMain("
+             "   in float4 iPosition : POSITION,"
+@@ -389,6 +389,7 @@
+             "   in float4 iColor : COLOR,"
+             "   out float4 oPosition : SV_POSITION,"
+             "   out float2 oUV : TEXCOORD,"
++            "   out float3 oSurfacePosition : TEXCOORD1,"
+             "   out float4 oSmoothColor : COLOR0";
+ 
+         if (!desc.flags.smoothShade) {
+@@ -399,7 +400,7 @@
+         }
+ 
+         vss <<
+-            "   RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor);"
++            "   RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSurfacePosition, oSmoothColor, oFlatColor);"
+             "}";
+ 
+         // Generate pixel shader.
+@@ -407,11 +408,12 @@
+         pss << std::string_view(RenderParamsText, sizeof(RenderParamsText));
+         pss << "RenderParams getRenderParams() {" + renderParamsCode + "; return rp; }";
+         pss <<
+-            "bool RasterPS(const RenderParams, float4, float2, float4, float4, bool, out float4, out float4);"
++            "bool RasterPS(const RenderParams, float4, float2, float3, float4, float4, bool, out float4, out float4);"
+             "[shader(\"pixel\")]"
+             "void PSMain("
+             "  in float4 vertexPosition : SV_POSITION"
+             ", in float2 vertexUV : TEXCOORD"
++            ", in float3 vertexSurfacePosition : TEXCOORD1"
+             ", in float4 vertexSmoothColor : COLOR0";
+ 
+         if (!desc.flags.smoothShade) {
+@@ -430,7 +432,7 @@
+         pss <<
+             "   float4 resultColor;"
+             "   float4 resultAlpha;"
+-            "   if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, false, resultColor, resultAlpha)) discard;"
++            "   if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSurfacePosition, vertexSmoothColor, vertexFlatColor, false, resultColor, resultAlpha)) discard;"
+             "   pixelColor = resultColor;"
+             "   pixelAlpha = resultAlpha;"
+             "}";
+--- a/src/shaders/HDMaterials.hlsli
++++ b/src/shaders/HDMaterials.hlsli
+@@ -55,3 +55,23 @@
+     float fade=1-smoothstep(.6f,3.0f,max(length(dxUV),length(dyUV)));
+     return 1+strength*fade*(dot(normal,light)-light.z)*.7f;
+ }
++
++float3 HDNormalize(float3 v,float3 fallback) {float l=dot(v,v);return l>1e-12f?v*rsqrt(l):fallback;}
++float3 HDNormalMapMaterial(float3 colour,float4 map,float3 position,float3 dpdx,float3 dpdy,float2 duvdx,float2 duvdy,float3 light,float strength,float shine,float fade) {
++    float determinant=duvdx.x*duvdy.y-duvdx.y*duvdy.x;
++    if(abs(determinant)<1e-12f)return colour;
++    float3 view=HDNormalize(-position,float3(0,0,1));
++    float3 n=HDNormalize(cross(dpdx,dpdy),view);if(dot(n,view)<0)n=-n;
++    float3 tangent=(dpdx*duvdy.y-dpdy*duvdx.y)/determinant;
++    tangent=HDNormalize(tangent-n*dot(n,tangent),float3(1,0,0));
++    float3 bitangent=(dpdy*duvdx.x-dpdx*duvdy.x)/determinant;
++    bitangent=HDNormalize(bitangent-n*dot(n,bitangent)-tangent*dot(tangent,bitangent),cross(n,tangent));
++    float3 sampled=map.rgb*2-1;sampled.xy*=saturate(strength)*fade;
++    float3 bumped=HDNormalize(tangent*sampled.x+bitangent*sampled.y+n*max(sampled.z,.1f),n);
++    light=HDNormalize(light,float3(-.45f,.30f,.80f));
++    float diffuse=clamp((dot(bumped,light)-dot(n,light))*.8f,-.18f,.18f);
++    float3 halfVector=HDNormalize(light+view,n);
++    float power=8+(1-saturate(map.a))*24;
++    float specular=pow(saturate(dot(bumped,halfVector)),power)*saturate(shine)*.08f*fade;
++    return saturate(colour*(1+diffuse)+specular*float3(.96f,.98f,1));
++}
+--- a/src/shaders/RasterPS.hlsl
++++ b/src/shaders/RasterPS.hlsl
+@@ -110,12 +110,13 @@
+ }
+ #endif
+ 
+-LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float2 vertexUV, float4 vertexSmoothColor, float4 vertexFlatColor,
++LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float2 vertexUV, float3 vertexSurfacePosition, float4 vertexSmoothColor, float4 vertexFlatColor,
+     bool isFrontFace, out float4 resultColor, out float4 resultAlpha) 
+ {
+     // Derivatives first, while every pixel of the quad is still running: they are undefined after a pixel returns, and
+     // WGSL refuses them in control flow that can differ between pixels.
+     const float ddxDepth = ddx(vertexPosition.z);
++    const float3 hdDdxPosition=ddx(vertexSurfacePosition),hdDdyPosition=ddy(vertexSurfacePosition);
+     const float ddyDepth = ddy(vertexPosition.z);
+     float2 ddxVertexUV = ddx(vertexUV);
+     float2 ddyVertexUV = ddy(vertexUV);
+@@ -292,6 +293,34 @@
+         texVal1 = sampleTexture(otherMode, rp.flags, textureUV, ddxVertexUV, ddyVertexUV, rdpTile, gpuTile, oneCycleHardwareBug);
+     }
+ #endif
++
++    if(hdMaterial==0x4e524d31 && renderFlagUsesTexture0(rp.flags) && texVal0.a>.98f) {
++        const uint normalTileIndex=instanceRenderIndices[RENDER_INDEX].rdpTileIndex+tileIndex0;
++        const RDPTile tile=RDPTiles[normalTileIndex];const GPUTile colour=drawGPUTile(instanceRenderIndices[RENDER_INDEX].rdpTileIndex,tileIndex0);
++        if(gpuTileFlagHighRes(colour.flags)) {
++            const float correction=otherMode.textPersp()==G_TP_PERSP?1:.5f;
++            const float2 uvScale=correction*float2(tile.shifts,tile.shiftt)*colour.tcScale/colour.textureDimensions.xy;
++            float2 normalUV=vertexUV*uvScale;
++            if(gpuTileFlagShiftedByHalf(colour.flags))normalUV+=.5f*colour.tcScale/colour.textureDimensions.xy;
++            normalUV-=float2(tile.uls,tile.ult)*colour.ulScale/4/colour.textureDimensions.xy;
++            const float2 dx=ddxVertexUV*uvScale,dy=ddyVertexUV*uvScale;
++            const RDPParams material=instanceRDPParams[instanceIndex];
++#ifndef PER_DRAW_TEXTURES
++            uint normalSampler=tile.nativeSampler;
++            if(normalSampler==NATIVE_SAMPLER_NONE) {
++                uint u=(tile.cms&2)?2:((tile.cms&1)?1:0),v=(tile.cmt&2)?2:((tile.cmt&1)?1:0);normalSampler=1+u*3+v;
++            }
++            float4 normalMap=sampleTextureGrad(gTextures[NonUniformResourceIndex(uint(material.keyCenter.z))],normalSampler,normalUV,dx,dy);
++            float fade=1-smoothstep(1.0f,3.0f,max(length(dx),length(dy))*material.keyCenterPad);
++            texVal0.rgb=HDNormalMapMaterial(texVal0.rgb,normalMap,vertexSurfacePosition,hdDdxPosition,hdDdyPosition,dx,dy,material.keyScale,
++                float(material.convertKPad[1]&65535)/1000.0f,float((material.convertKPad[1]>>16)&65535)/1000.0f,fade);
++#else
++            // Descriptor-free devices retain bounded height relief.
++            float h=dot(texVal0.rgb,float3(.2126f,.7152f,.0722f));
++            texVal0.rgb*=HDReliefFactor(float2(ddx(h),ddy(h)),ddxVertexUV,ddyVertexUV,float(material.convertKPad[1]&65535)/1000.0f);
++#endif
++        }
++    }
+ 
+     if(hdMaterial==0x4d4f5554) {
+         // Keep only the animated mouth pigment. Native skin/atlas borders
+@@ -448,6 +477,7 @@
+ void PSMain(
+       in float4 vertexPosition : SV_POSITION
+     , in float2 vertexUV : TEXCOORD
++    , in float3 vertexSurfacePosition : TEXCOORD1
+     , in float4 vertexSmoothColor : COLOR0
+ #if defined(DYNAMIC_RENDER_PARAMS) || defined(VERTEX_FLAT_COLOR)
+     , nointerpolation in float4 vertexFlatColor : COLOR1
+@@ -481,7 +511,7 @@
+     float4 resultColor;
+     float4 resultAlpha;
+     float resultDepth;
+-    if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSmoothColor, vertexFlatColor, isFrontFace, resultColor, resultAlpha)) {
++    if (!RasterPS(getRenderParams(), vertexPosition, vertexUV, vertexSurfacePosition, vertexSmoothColor, vertexFlatColor, isFrontFace, resultColor, resultAlpha)) {
+         discard;
+     }
+ 
+--- a/src/shaders/RasterVS.hlsl
++++ b/src/shaders/RasterVS.hlsl
+@@ -12,8 +12,15 @@
+ 
+ [[vk::push_constant]] ConstantBuffer<RasterParams> gConstants : register(b0, space0);
+ 
+-LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in float2 iUV, in float4 iColor, out float4 oPosition, out float2 oUV, out float4 oSmoothColor, out float4 oFlatColor) {
++LIBRARY_EXPORT void RasterVS(const RenderParams rp, in float4 iPosition, in float2 iUV, in float4 iColor, out float4 oPosition, out float2 oUV, out float3 oSurfacePosition, out float4 oSmoothColor, out float4 oFlatColor) {
+     float4 ndcPos = iPosition;
++    oSurfacePosition=0;
++    const uint materialInstance=instanceRenderIndices[RENDER_INDEX].instanceIndex;
++    if(instanceRDPParams[materialInstance].convertKPad[0]==0x4e524d31) {
++        const RDPParams material=instanceRDPParams[materialInstance];
++        oSurfacePosition=float3((iPosition.x-asfloat(material.convertK[3]))*iPosition.w*asfloat(material.convertK[0]),
++            (iPosition.y-asfloat(material.convertK[4]))*iPosition.w*asfloat(material.convertK[1]),iPosition.w*asfloat(material.convertK[2]));
++    }
+     
+     // Skip any sort of transformation on the coordinates when rendering rects.
+     if (!renderFlagRect(rp.flags)) {
+@@ -59,6 +66,7 @@
+ #endif
+     , out float4 oPosition : SV_POSITION
+     , out float2 oUV : TEXCOORD
++    , out float3 oSurfacePosition : TEXCOORD1
+     , out float4 oSmoothColor : COLOR0
+ #if defined(DYNAMIC_RENDER_PARAMS) || defined(VERTEX_FLAT_COLOR)
+ #ifdef WEBGPU
+@@ -81,6 +89,6 @@
+     gRenderIndex = iInstance;
+     oRenderIndex = iInstance;
+ #endif
+-    RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSmoothColor, oFlatColor);
++    RasterVS(getRenderParams(), iPosition, iUV, iColor, oPosition, oUV, oSurfacePosition, oSmoothColor, oFlatColor);
+ }
+ #endif
+\ No newline at end of file

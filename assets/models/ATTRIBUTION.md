@@ -40,3 +40,5 @@ python tools/prepare_hd_actor.py --glb assets/models/globox-source.glb --binding
 ```
 
 Bindings record source SHA-256, stable native UV probes, native reference matrices and local quantization. They do not contain a ROM or executable game logic. The adapter retains original parts until the corresponding HD images are ready, and supported actors have Graphics toggles. The experimental HD Henchman guards are temporarily disabled in 1.0.4.
+
+1.0.5 adaptations add source jaw-weight export, a recoloured red mouth-interior atlas, native facial material/UV binding for Ly, palette-driven Uglette colouring and bounded family-part association. These remain adapted versions of the credited source models.

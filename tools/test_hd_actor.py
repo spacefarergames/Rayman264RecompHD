@@ -121,6 +121,17 @@ class NativeModelBindingTests(unittest.TestCase):
             white+=min(r,g,b)>170
         self.assertGreater(red,10);self.assertGreater(white,10)
 
+    def test_jaw_rig_and_red_interior_are_separate_from_face_skin(self):
+        head=next(p for p in self.model['profiles'] if p['name']=='head')
+        self.assertEqual(len(head['jawPivot']),3)
+        self.assertTrue(all(math.isfinite(v) for v in head['jawPivot']))
+        skin=next(s for s in head['sections'] if s['sourceMesh']==1)
+        mouth=next(s for s in head['sections'] if s['sourceMesh']==3)
+        self.assertNotEqual(skin['texture'],mouth['texture'])
+        self.assertGreater(sum(v.get('jawWeight',0)>.5 for v in skin['vertices']),50)
+        self.assertGreater(sum(v.get('jawWeight',0)>.5 for v in mouth['vertices']),50)
+        self.assertFalse(any(s.get('nativeMaterial',False) for s in head['sections']))
+
     def test_repeating_hair_uvs_sample_matching_yellow(self):
         from hd_textures import read_png_rgba
         hair=[p for p in self.model['profiles'] if p['name'].startswith('hair_')]

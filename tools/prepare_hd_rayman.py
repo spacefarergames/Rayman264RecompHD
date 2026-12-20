@@ -167,6 +167,13 @@ def convert_model(glb, bindings, destination):
         (destination/name).write_bytes(data)
         textures.append(name)
     result = dict(format=2,source='SAB64 / Rayman (Rayman 2 Promo Art)',textures=textures,profiles=[])
+    from prepare_hd_actor import node_matrices
+    worlds,parents=node_matrices(doc)
+    jaw_node=next(i for i,n in enumerate(doc['nodes']) if n.get('name')=='Jaw_09')
+    def jaw_descendant(node):
+        while node in parents and node!=jaw_node:node=parents[node]
+        return node==jaw_node
+
     for profile in bindings:
         ref = profile['reference']
         mask = list(profile['uvMask'])
@@ -193,6 +200,8 @@ def convert_model(glb, bindings, destination):
                     point = native_axes(p,profile['name'])
                     points.append(point)
                     vertex=dict(position=point,normal=native_axes(n,profile['name']),uv=list(t))
+                    if profile['name']=='head':
+                        vertex['jawWeight']=min(1.0,sum(float(w) for j,w in zip(bone_ids[vi],bone_weights[vi]) if jaw_descendant(skin['joints'][int(j)])))
                     if index==1:
                         vertex['mouthWeight']=min(1.0,sum(float(w) for j,w in zip(bone_ids[vi],bone_weights[vi]) if skin['joints'][int(j)] in mouth_bones))
                     s['vertices'].append(vertex)
@@ -229,6 +238,14 @@ def convert_model(glb, bindings, destination):
         if profile['name']=='head':
             bind_native_faces(sections,ref)
             mouth=next(section for section in sections if section['sourceMesh']==3)
+            # A dedicated interior atlas keeps the red cavity off the skin material.
+            from PIL import Image
+            interior=Image.open(destination/textures[mouth['texture']]).convert('RGBA')
+            pixels=list(interior.get_flattened_data()) if hasattr(interior,'get_flattened_data') else list(interior.getdata())
+            pixels=[(round(r*.72),round(g*.28),round(b*.40),a) if 65<r<190 and r>g*1.5 and b<g*1.4 else (r,g,b,a) for r,g,b,a in pixels]
+            interior.putdata(pixels);interior.save(destination/'mouth-interior.png')
+            mouth['texture']=len(textures);textures.append('mouth-interior.png')
+
             refs=mouth['nativeReference'];center=[sum(v[k] for v in refs)/len(refs) for k in range(3)]
             low=[min(v['position'][k] for v in mouth['vertices']) for k in range(3)]
             high=[max(v['position'][k] for v in mouth['vertices']) for k in range(3)]
@@ -244,7 +261,11 @@ def convert_model(glb, bindings, destination):
             # Keep the outer face on its source skin atlas. Projecting the native
             # mouth texture over jaw-weighted skin paints a dark chin patch.
             # The separate cavity retains its interior atlas and mouth driver.
-        result['profiles'].append(dict(name=profile['name'],reference=ref,uvMask=mask,sections=sections))
+        exported=dict(name=profile['name'],reference=ref,uvMask=mask,sections=sections)
+        if profile['name']=='head':
+            pivot=native_axes(worlds[jaw_node][:3,3],'head')
+            exported['jawPivot']=[round(pivot[k]*scale[k]+shift[k],6) for k in range(3)]
+        result['profiles'].append(exported)
     (destination/'rayman.r2hd.json').write_text(json.dumps(result,separators=(',',':')),encoding='utf-8')
     return result
 

@@ -135,7 +135,8 @@ class PipelineTests(unittest.TestCase):
         worker=Worker(self.root,self.binary,self.root,"test")
         self.assertTrue(worker.state[key]["prebuilt"])
         with patch("hd_textures.subprocess.run") as gpu:
-            self.assertFalse(worker.scan(force=True));gpu.assert_not_called()
+            self.assertTrue(worker.scan(force=True));gpu.assert_not_called()
+            self.assertFalse(worker.scan(force=True))
         db=json.loads((worker.pack/"rt64.json").read_text())
         self.assertEqual(db["textures"][0]["path"],relative)
 
@@ -204,7 +205,8 @@ class PipelineTests(unittest.TestCase):
         with patch.object(self.worker, "budget", return_value=1), patch("hd_textures.time.sleep"), patch("hd_textures.subprocess.run", side_effect=self.upscale) as gpu:
             self.assertTrue(self.worker.scan(force=True))
             self.assertEqual(gpu.call_count, 3)
-        self.assertEqual(len(self.worker.state), 3)
+        self.assertEqual(sum(not e["path"].startswith("normals/") for e in self.worker.state.values()), 3)
+        self.assertEqual(sum(e["path"].startswith("normals/") for e in self.worker.state.values()), 3)
 
     def test_background_is_default(self):
         self.assertEqual(self.worker.budget(), 1)

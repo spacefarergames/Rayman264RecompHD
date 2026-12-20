@@ -1,4 +1,4 @@
-# RecompLauncher support report — 1.0.3
+# RecompLauncher integration
 
 ## What I added
 
@@ -6,7 +6,7 @@ The existing manifest had no game input or direct launch arguments, and listed i
 
 `RECOMPLAUNCHER_DATA` takes precedence over portable mode on every native platform. Under the launcher, saves/settings/logs use that data root; generated HD files use `cache/hd`, and RT64 data uses `cache/rt64`. The shipped pack stays read-only in `hd/pack`, and the worker skips duplicate AI jobs for its textures. `--game` imports through the existing native validator and starts directly. The same importer accepts any N64 byte order and bounded ZIPs containing one ROM, including through the ordinary picker. Without launcher arguments/environment, the usual standalone menu and portable path remain available.
 
-The packaging tool always copies the manifest beside the executable. Default settings ship in `defaults/`, and initialize only missing files. Existing settings are not release payload files. The README badge links to the launcher homepage because this repository was not found in its catalog when checked.
+The packaging tool always copies the manifest beside the executable. Default settings ship in `defaults/`, and initialize only missing files. Existing settings are not release payload files. The README badge opens the [Rayman 2 HD Recomp game page](https://recomplauncher.com/game/rayman264recomphd). The original integration checks below were performed for 1.0.3; 1.0.5 retains this setup and validates the updated manifest.
 
 ## What I checked, and how
 

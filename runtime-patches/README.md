@@ -63,3 +63,7 @@ file per submodule, `<submodule>-<n>-<what>.patch`, numbered after that submodul
 The patch applier uses natural numeric ordering so patch 10 follows patch 9. Closed eyelid variants in the source models are omitted from neutral NPC rendering; original rendering remains the fallback for unknown parts.
 
 `rt64-11-release-104-faces-water.patch` adds facial deformation and material support on HD surfaces, boot-image redraws, reactive raster water and bounded level shadow coverage. Apply in numeric order after patch 10.
+
+`rt64-12-face-variants-texture-edges.patch` adds referenced-vertex facial binding, ordered material reuse, jaw/phoneme support, native eye materials, palette variants, family-part scale checks, continuous HD sampling and conservative shadow assembly. Apply after patch 11. The final-boss script query fix is a game hook in `us.toml`.
+
+`rt64-13-normal-maps-raster-materials.patch` adds a separate hash namespace for generated normal maps, asynchronous texture-cache loads, viewport-aware view reconstruction, tangent-space raster shading and bounded surface shine. Opaque 3D surfaces only; native material constants and framebuffer transitions retain their original path.
