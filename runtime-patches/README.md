@@ -67,3 +67,5 @@ The patch applier uses natural numeric ordering so patch 10 follows patch 9. Clo
 `rt64-12-face-variants-texture-edges.patch` adds referenced-vertex facial binding, ordered material reuse, jaw/phoneme support, native eye materials, palette variants, family-part scale checks, continuous HD sampling and conservative shadow assembly. Apply after patch 11. The final-boss script query fix is a game hook in `us.toml`.
 
 `rt64-13-normal-maps-raster-materials.patch` adds a separate hash namespace for generated normal maps, asynchronous texture-cache loads, viewport-aware view reconstruction, tangent-space raster shading and bounded surface shine. Opaque 3D surfaces only; native material constants and framebuffer transitions retain their original path.
+
+`rt64-14-collectibles-visibility-and-models.patch` adds bounded native Lum identity records and sprite-derived volume geometry, preserving UVs, depth, material tiles, opacity and rectangle interpolation. It keeps source raw vertex counts separate from replacement geometry.

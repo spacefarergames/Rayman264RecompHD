@@ -13,9 +13,12 @@
 #include "util/file.h"
 #include "rayman2.h"
 #include "common/rt64_hd_effects.h"
+#include "common/rt64_hd_collectibles.h"
 
 static void apply_hd_options() {
     auto& config = recompui::config::get_graphics_config();
+    RT64::HD::lumModels = std::get<bool>(config.get_option_value("hd_lum_models"));
+    RT64::HD::collectibleRange = std::get<uint32_t>(config.get_option_value("hd_collectible_distance"));
     RT64::HD::planarShadows = std::get<bool>(config.get_option_value("hd_planar_shadows"));
     RT64::HD::planarWorld = std::get<bool>(config.get_option_value("hd_planar_world"));
     RT64::HD::planarStrength = float(std::get<double>(config.get_option_value("hd_planar_strength"))) / 100.0f;
@@ -51,6 +54,24 @@ static void apply_hd_options() {
     RT64::HD::textures = std::get<bool>(config.get_option_value("hd_textures"));
 }
 
+// UI controls read the temporary values while the Apply/Cancel footer is open.
+// Each compound condition is evaluated once; independent parent dependencies
+// would otherwise overwrite each other's disabled state in the frontend.
+static void update_hd_controls() {
+    auto& config=recompui::config::get_graphics_config();
+    auto on=[&](const char* id){return std::get<bool>(config.get_temp_option_value(id));};
+    auto disabled=[&](const char* id,bool value){config.update_option_disabled(id,value);};
+    const bool maps=on("hd_normal_maps")&&on("hd_textures");
+    disabled("hd_normal_maps",!on("hd_textures"));
+    disabled("hd_normal_strength",!maps);disabled("hd_surface_shine",!maps);
+    for(const auto& pair:std::vector<std::pair<const char*,const char*>>{
+        {"hd_water_motion","hd_water"},{"hd_water_strength","hd_water"},{"hd_water_reactive","hd_water"},
+        {"hd_grass_density","hd_grass"},{"hd_leaf_density","hd_leaves"},{"hd_particle_density","hd_particles"},
+        {"hd_planar_world","hd_planar_shadows"},{"hd_planar_strength","hd_planar_shadows"},{"hd_planar_softness","hd_planar_shadows"},
+        {"hd_capture_2d","hd_capture"}})disabled(pair.first,!on(pair.second));
+    disabled("hd_henchman_model",true);
+}
+
 void r2::init_config() {
     std::filesystem::path app_dir = recompui::file::get_app_folder_path();
     if (!app_dir.empty()) {
@@ -72,6 +93,9 @@ void r2::init_config() {
     );
     recompui::config::create_controls_tab();
     auto& graphics = recompui::config::create_graphics_tab();
+    graphics.add_bool_option("hd_lum_models", "Animated 3D Lums", "Use sprite-derived volumetric Lum meshes with the original colours, glow and animation frames. Only world Lums change; HUD icons and collection behaviour stay native.", true);
+    const std::vector<recomp::config::ConfigOptionEnumOption> visibility = {{0,"Original","Original"},{1,"Extended","Extended (2x)"},{2,"Far","Far (3x)"}};
+    graphics.add_enum_option("hd_collectible_distance", "Object Draw Distance", "Keep loaded Lums, cages and other actors/props visible farther away, with smooth native fades. Original restores console distances. Sector and camera clipping remain active; Far can increase rendering cost.", visibility, uint32_t(1));
     graphics.add_bool_option("hd_globox_model", "HD Globox", "Use the attributed HD replacement with native body-part animation. Unrecognized variants retain the original rendering.", true);
     graphics.add_bool_option("hd_henchman_model", "HD Henchmen (Unavailable)", "Temporarily disabled while the guard replacement is corrected. Guards use their original models.", false);
     graphics.add_bool_option("hd_razorbeard_model", "HD Razorbeard Hat", "Replace only Razorbeard's hat. His original body, face and animation remain unchanged.", true);
@@ -112,9 +136,10 @@ void r2::init_config() {
         {0, "AfterPlay", "After play"}, {1, "Background", "Background"}, {2, "Fast", "Fast"}
     };
     graphics.add_enum_option("hd_upscale_budget", "Upscayl GPU Budget", "Background uses small throttled batches so completed textures become visible during play. Fast finishes the queue sooner but competes more with rendering. After play saves GPU work until the game closes. Upscayl Lite is used in every mode.", budgets, uint32_t(1));
-    for (const auto* id : {"hd_normal_maps", "hd_normal_strength", "hd_surface_shine", "hd_globox_model", "hd_henchman_model", "hd_razorbeard_model", "hd_ly_model", "hd_texture_relief", "hd_water_motion", "hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_reactive", "hd_water_strength", "hd_framebuffers"}) {
+    for (const auto* id : {"hd_lum_models", "hd_collectible_distance", "hd_normal_maps", "hd_normal_strength", "hd_surface_shine", "hd_globox_model", "hd_henchman_model", "hd_razorbeard_model", "hd_ly_model", "hd_texture_relief", "hd_water_motion", "hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_reactive", "hd_water_strength", "hd_framebuffers"}) {
         graphics.add_option_change_callback(id, [](auto, auto, recomp::config::OptionChangeContext context) {
             if (context == recomp::config::OptionChangeContext::Permanent) apply_hd_options();
+            update_hd_controls();
         });
     }
     auto& sound = recompui::config::create_sound_tab();
@@ -124,6 +149,12 @@ void r2::init_config() {
     sound.add_option_change_callback("audio_buffer", [applyAudio](auto,auto,recomp::config::OptionChangeContext context){if(context==recomp::config::OptionChangeContext::Permanent)applyAudio();});
     recompui::config::create_mods_tab();
     recompui::config::finalize();
+    // Existing profiles must not show an unavailable replacement as enabled.
+    // Creating later tabs can reallocate the frontend's config vector.
+    auto& loaded_graphics=recompui::config::get_graphics_config();
+    loaded_graphics.update_option_value("hd_henchman_model",false);
+    loaded_graphics.apply_option_value("hd_henchman_model");
     apply_hd_options();
     applyAudio();
+    update_hd_controls();
 }

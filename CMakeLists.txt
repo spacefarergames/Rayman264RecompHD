@@ -225,6 +225,7 @@ target_sources(Rayman2Recompiled PRIVATE
     ${CMAKE_SOURCE_DIR}/src/main/hd_textures.cpp
     ${CMAKE_SOURCE_DIR}/src/main/register_overlays.cpp
     ${CMAKE_SOURCE_DIR}/src/game/camera_view.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/collectibles.cpp
     ${CMAKE_SOURCE_DIR}/src/game/demo_timing.cpp
     ${CMAKE_SOURCE_DIR}/src/game/config.cpp
     ${CMAKE_SOURCE_DIR}/src/game/pak_manager.cpp

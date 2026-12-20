@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def package(runtime, executable, pack, output, version="1.0.5"):
+def package(runtime, executable, pack, output, version="1.0.6-dev"):
     if output.exists():
         raise ValueError("Use a new output folder")
     for name in ['msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
@@ -75,7 +75,7 @@ def package(runtime, executable, pack, output, version="1.0.5"):
     sound["audio_buffer"] = "Stable"
     (defaults/"sound.json").write_text(json.dumps(sound, indent=2)+"\n")
     graphics = json.loads((defaults/"graphics.json").read_text())
-    graphics.update(rr_option="Manual", rr_manual_value=60, hd_rayman_model=True, hd_compatibility="Auto", hd_upscale_budget="Background",
+    graphics.update(rr_option="Manual", rr_manual_value=60, hd_rayman_model=True, hd_lum_models=True, hd_collectible_distance="Extended", hd_compatibility="Auto", hd_upscale_budget="Background",
                     hd_planar_shadows=True, hd_planar_world=True, hd_planar_strength=35, hd_planar_softness=60,
                     hd_globox_model=True,hd_henchman_model=False,hd_razorbeard_model=True,hd_ly_model=True,hd_normal_maps=True,hd_normal_strength=25,hd_surface_shine=12,hd_water=True,hd_water_reactive=True,hd_water_strength=35,hd_water_motion=35,hd_texture_relief=25,hd_framebuffers=True)
     (defaults/"graphics.json").write_text(json.dumps(graphics, indent=2)+"\n")
@@ -122,6 +122,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['runtime', 'executable', 'pack', 'output']:
         parser.add_argument('--'+name, type=Path, required=True)
-    parser.add_argument("--version",default="1.0.5")
+    parser.add_argument("--version",default="1.0.6-dev")
     args = parser.parse_args()
     package(args.runtime, args.executable, args.pack, args.output,args.version)

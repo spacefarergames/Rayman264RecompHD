@@ -25,3 +25,8 @@
     from { transform: scale(1.015) translateX(-0.25%); }
     to { transform: scale(1.035) translateX(0.25%); }
 }
+
+/* Consistent keyboard/controller focus and restrained movement in overlays. */
+.hd-game-actions button:focus { border-color: #ffda68; background-color: #352044e8; }
+.hd-game-actions button:active { transform: translateX(3dp); }
+.hd-modal-panel button { transition: background-color 0.12s cubic-out, color 0.12s cubic-out; }

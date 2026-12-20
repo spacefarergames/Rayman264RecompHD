@@ -942,6 +942,60 @@
         "hd_surface_shine": "12"
       },
       "help": "Small moving highlights on normal-mapped surfaces."
+    },
+    {
+      "id": "hd_lum_models",
+      "label": "Animated 3D Lums",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_lum_models": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_lum_models": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_lum_models": "true"
+      },
+      "help": "Sprite-derived 3D volumes retain native artwork, glow, animation and collection behaviour."
+    },
+    {
+      "id": "hd_collectible_distance",
+      "label": "Object Draw Distance",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "hd_collectible_distance": "\"Original\""
+          }
+        },
+        {
+          "label": "Extended (2x)",
+          "set": {
+            "hd_collectible_distance": "\"Extended\""
+          }
+        },
+        {
+          "label": "Far (3x)",
+          "set": {
+            "hd_collectible_distance": "\"Far\""
+          }
+        }
+      ],
+      "defaults": {
+        "hd_collectible_distance": "\"Extended\""
+      },
+      "help": "Extend loaded Lums, cages and actor/prop fades. Sector/camera clipping remains active."
     }
   ],
   "saves": [

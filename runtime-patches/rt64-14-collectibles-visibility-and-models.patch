@@ -1,0 +1,279 @@
+--- /dev/null
++++ b/src/common/rt64_hd_collectibles.h
+@@ -0,0 +1,77 @@
++#pragma once
++// Native object identity and depth identify world Lums without colour guesses.
++// Matrix associations are optional research data; UI and unrelated sprites stay native.
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <mutex>
++#include <map>
++#include <vector>
++#include <algorithm>
++#include <cmath>
++#include <unordered_map>
++namespace RT64 { namespace HD {
++inline std::atomic<bool> lumModels{true};
++inline std::atomic<unsigned> collectibleRange{1};
++struct CollectibleObject {uint32_t object=0,model=0,instance=0,family=0;};
++struct CollectibleMatrix {CollectibleObject object;uint64_t time=0;};
++inline std::mutex collectibleMutex;
++inline std::unordered_map<uint32_t,CollectibleMatrix> collectibleMatrices;
++inline uint64_t collectibleClock() {return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
++inline void publishCollectibleMatrix(uint32_t matrix,const CollectibleObject& object) {
++ const auto now=collectibleClock();std::lock_guard lock(collectibleMutex);
++ if(collectibleMatrices.size()>=8192)for(auto i=collectibleMatrices.begin();i!=collectibleMatrices.end();) {if(now-i->second.time>1500)i=collectibleMatrices.erase(i);else ++i;}
++ if(collectibleMatrices.size()<8192)collectibleMatrices[matrix&0x7fffff]={object,now};
++}
++inline CollectibleObject readCollectibleMatrix(uint32_t matrix) {
++ const auto now=collectibleClock();std::lock_guard lock(collectibleMutex);auto i=collectibleMatrices.find(matrix&0x7fffff);
++ return i!=collectibleMatrices.end()&&now-i->second.time<1500?i->second.object:CollectibleObject{};
++}
++
++inline unsigned collectibleFade(unsigned native,unsigned nativeFar,unsigned range) {
++ if(!range||!native||!nativeFar||native>nativeFar)return native;
++ unsigned factor=1+std::min(range,2u);
++ return nativeFar*factor<=255?native*factor:unsigned((uint64_t(native)*255)/nativeFar);
++}
++inline bool nativeLumFamily(uint32_t family) {return family==0x8000;}
++using LumSpriteKey=std::array<int32_t,5>;
++struct LumSprite {CollectibleObject object;float clipW=0;uint64_t time=0;float pose=0;};
++inline std::map<LumSpriteKey,LumSprite> lumSprites;
++inline void publishLumSprite(const LumSpriteKey& key,const CollectibleObject& object,float w,float pose=0) {
++ const auto now=collectibleClock();std::lock_guard lock(collectibleMutex);
++ if(lumSprites.size()>=2048)for(auto i=lumSprites.begin();i!=lumSprites.end();) {if(now-i->second.time>1500)i=lumSprites.erase(i);else ++i;}
++ if(!nativeLumFamily(object.model)||!std::isfinite(w)||w<=1){lumSprites.erase(key);return;}
++ if(lumSprites.size()<2048)lumSprites[key]={object,w,now,pose};
++}
++inline LumSprite readLumSprite(const LumSpriteKey& key) {
++ const auto now=collectibleClock();std::lock_guard lock(collectibleMutex);auto i=lumSprites.find(key);
++ return i!=lumSprites.end()&&now-i->second.time<1500?i->second:LumSprite{};
++}
++
++struct LumVertex {std::array<float,4> clip,color;std::array<float,2> uv;};
++inline std::vector<LumVertex> buildLumVolume(float depth,float w,float radius,float projectionB,
++    std::array<float,2> uv0,std::array<float,2> uv1,unsigned steps,float amount=1,float pose=0) {
++ std::vector<LumVertex> result;
++ if(!std::isfinite(depth)||depth<=0||depth>=1||!std::isfinite(w)||w<=1||!std::isfinite(radius)||radius<=0||!std::isfinite(projectionB))return result;
++ steps=std::clamp(steps,2u,12u);radius=std::min(radius,w*.08f)*std::clamp(amount,0.0f,1.0f);result.reserve(steps*steps*12);
++ auto profile=[](float x,float y) {float body=std::max(0.0f,1-x*x/.64f-(y-.18f)*(y-.18f)/.56f);float wing=std::max(0.0f,(1-x*x)*(1-y*y))*.035f;return std::sqrt(body)*.65f+wing;};
++ auto vertex=[&](unsigned x,unsigned y,float side) {
++  float px=-1+2*float(x)/steps,py=-1+2*float(y)/steps;
++  float wing=std::clamp((-py-.05f)*2,0.0f,1.0f)*std::abs(px)*(1-px*px)*(1-py*py);
++  float dz=(side*profile(px,py)+std::sin(pose)*wing*.22f)*radius,weight=w+dz;
++  float z=std::clamp(depth+projectionB*(1/weight-1/w),0.00001f,.99999f);
++  constexpr float e=.005f;float nx=(profile(px+e,py)-profile(px-e,py))/(2*e),ny=(profile(px,py+e)-profile(px,py-e))/(2*e);
++  float length=std::sqrt(nx*nx+ny*ny+1);LumVertex v;
++  v.clip={px*w,-py*w,z*weight,weight};
++  v.color={.5f+nx*.5f/length,.5f-ny*.5f/length,.5f-side*.5f/length,1};
++  v.uv={uv0[0]+(uv1[0]-uv0[0])*float(x)/steps,uv0[1]+(uv1[1]-uv0[1])*float(y)/steps};return v;
++ };
++ // Far surface first, near surface second; native translucent blending remains.
++ for(float side:{1.0f,-1.0f})for(unsigned y=0;y<steps;++y)for(unsigned x=0;x<steps;++x) {
++  auto a=vertex(x,y,side),b=vertex(x+1,y,side),c=vertex(x,y+1,side),d=vertex(x+1,y+1,side);
++  result.insert(result.end(),{a,b,c,d,c,b});
++ }
++ return result;
++}
++} }
+--- a/src/hle/rt64_draw_call.h
++++ b/src/hle/rt64_draw_call.h
+@@ -71,6 +71,7 @@
+         // Global frame call index.
+         uint32_t uid;
+         bool hdGenerated = false;
++        uint16_t hdLumSourceTriangles = 0;
+         bool hdHiddenNative = false;
+         uint32_t callIndex;
+         uint16_t minWorldMatrix;
+--- /dev/null
++++ b/src/hle/rt64_hd_collectibles.h
+@@ -0,0 +1,53 @@
++#pragma once
++#include "common/rt64_hd_collectibles.h"
++#include "common/rt64_hd_effects.h"
++#include "rt64_workload.h"
++#include <cstdio>
++#include <cstdlib>
++namespace RT64 { namespace HD {
++inline void generateLumModels(Workload& workload) {
++ if(!lumModels.load()||!gameplay.load())return;auto& data=workload.drawData;
++ uint32_t cursor=uint32_t(workload.drawRanges.triPosFloats.first/4),made=0;
++ const unsigned budget=effectiveQuality()==0?24:48,steps=effectiveQuality()==0?4:(effectiveQuality()==2?12:8);
++ for(unsigned fi=0;fi<workload.fbPairCount;++fi) {
++  auto& pair=workload.fbPairs[fi];
++  if(!pair.hdProjectionValid) {for(unsigned pi=0;pi<pair.projectionCount;++pi)if(!pair.projections[pi].usesViewport())for(unsigned ci=0;ci<pair.projections[pi].gameCallCount;++ci)cursor+=pair.projections[pi].gameCalls[ci].callDesc.triangleCount*3;continue;}
++  const auto t=pair.hdProjectionIndex;
++  if(t>=data.projTransforms.size()||t>=data.rspViewports.size()) {
++   for(unsigned pi=0;pi<pair.projectionCount;++pi)if(!pair.projections[pi].usesViewport())for(unsigned ci=0;ci<pair.projections[pi].gameCallCount;++ci){auto& c=pair.projections[pi].gameCalls[ci].callDesc;cursor+=(c.hdLumSourceTriangles?c.hdLumSourceTriangles:c.triangleCount)*3;}
++   continue;
++  }
++  const auto& pm=data.projTransforms[t];const auto& vp=data.rspViewports[t];
++  const float sx=std::abs(float(vp.scale.x)*float(pm[0][0])),sy=std::abs(float(vp.scale.y)*float(pm[1][1]));
++  for(unsigned pi=0;pi<pair.projectionCount;++pi) {
++   auto& proj=pair.projections[pi];if(proj.usesViewport())continue;
++   for(unsigned ci=0;ci<proj.gameCallCount;++ci) {
++    auto& game=proj.gameCalls[ci];auto& c=game.callDesc;const auto source=cursor;cursor+=(c.hdLumSourceTriangles?c.hdLumSourceTriangles:c.triangleCount)*3;
++    if(proj.type!=Projection::Type::Rectangle||made>=budget||c.hdGenerated||c.triangleCount!=2)continue;
++    auto lum=readLumSprite({c.gameRect.ulx,c.gameRect.uly,c.gameRect.lrx,c.gameRect.lry,int32_t(std::lround(float(c.rdpParams.primDepth.x)*32768))});
++    if(!lum.object.object)continue;
++    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")){static bool noted=false;if(!noted){fprintf(stderr,"HD Lum source: tiles=%u zcmp=%u zsource=%u raw=%u copy=%u scale=%.3f w=%.3f\n",c.tileCount,unsigned(c.otherMode.zCmp()),unsigned(c.otherMode.zSource()),c.tileCount?unsigned(data.callTiles[c.tileIndex].rawTMEM):0,c.tileCount?unsigned(data.callTiles[c.tileIndex].tileCopyUsed):0,float(pair.hdDepthViewport.x),lum.clipW);noted=true;}}
++    if(!c.tileCount||!c.otherMode.zCmp()||c.otherMode.zSource()!=G_ZS_PRIM||sx<1e-5f||sy<1e-5f)continue;
++    const auto& tile=data.callTiles[c.tileIndex];if(!tile.valid||tile.tileCopyUsed)continue;
++    float width=float(c.gameRect.lrx-c.gameRect.ulx)*.25f,height=float(c.gameRect.lry-c.gameRect.uly)*.25f;
++    if(width<4||height<4||width>256||height>256||source*2+11>=data.triTcFloats.size())continue;
++
++    // CPU sprite projection uses world units; RSP scene matrices use the
++    // level's render scale (typically 32 or 64). Both depth terms must agree.
++    const float denominator=float(pm[2][2]+pm[2][3]);
++    const float renderScale=std::abs(denominator)>1e-7f?std::max(1.0f,std::abs(float(pm[3][2])/denominator)):1.0f;
++    const float clipW=lum.clipW*renderScale;
++    float radius=std::min(width*clipW/(2*sx),height*clipW/(2*sy))*.45f;
++    const std::array<float,2> uv0{data.triTcFloats[source*2],data.triTcFloats[source*2+1]},uv1{data.triTcFloats[source*2+6],data.triTcFloats[source*2+7]};
++    auto vertices=buildLumVolume(float(c.rdpParams.primDepth.x),clipW,radius,float(pm[3][2])*.5f,uv0,uv1,steps,std::clamp((std::min(width,height)-4)/8,0.0f,1.0f),lum.pose);
++    if(vertices.empty())continue;
++    game.meshDesc.rawVertexStart=uint32_t(data.triPosFloats.size()/4);
++    for(const auto& v:vertices) {data.triPosFloats.insert(data.triPosFloats.end(),v.clip.begin(),v.clip.end());data.triTcFloats.insert(data.triTcFloats.end(),v.uv.begin(),v.uv.end());data.triColorFloats.insert(data.triColorFloats.end(),v.color.begin(),v.color.end());}
++    c.hdLumSourceTriangles=c.triangleCount;c.triangleCount=uint32_t(vertices.size()/3);c.hdGenerated=true;
++    c.otherMode.H|=G_TP_PERSP;c.otherMode.L&=~(1u<<G_MDSFT_ZSRCSEL);c.rdpParams.convertKPad[0]=0x4c554d33;++made;
++   }
++  }
++ }
++ if(made&&std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {static uint64_t last=0;auto now=collectibleClock();if(now-last>3000){fprintf(stderr,"HD Lums: %u animated sprite-derived 3D volumes, native colour/UV/depth retained\n",made);last=now;}}
++}
++} }
+--- a/src/hle/rt64_hd_model_research.h
++++ b/src/hle/rt64_hd_model_research.h
+@@ -1,3 +1,4 @@
++#include "common/rt64_hd_collectibles.h"
+ #pragma once
+ #include "rt64_workload.h"
+ #include <cstdio>
+@@ -26,6 +27,10 @@
+         fprintf(f,"m %zu %u",i,i<d.worldTransformPhysicalAddresses.size()?d.worldTransformPhysicalAddresses[i]:0);
+         for(int r=0;r<4;++r)for(int c=0;c<4;++c)fprintf(f," %.9g",float(d.worldTransforms[i][r][c]));
+         fprintf(f,"\n");
++        if(i<d.worldTransformPhysicalAddresses.size()) {
++            auto object=readCollectibleMatrix(d.worldTransformPhysicalAddresses[i]);
++            if(object.object)fprintf(f,"o %zu %08x %08x %08x %08x\n",i,object.object,object.model,object.instance,object.family);
++        }
+     }
+     for(size_t i=0;i<d.vertexCount();++i) {
+         fprintf(f,"v %zu %u %.9g %.9g %.9g %u %u %u %u %.9g %.9g\n",i,d.worldIndices[i],d.posFloats[i*3],d.posFloats[i*3+1],d.posFloats[i*3+2],d.normColBytes[i*4],d.normColBytes[i*4+1],d.normColBytes[i*4+2],d.normColBytes[i*4+3],d.tcFloats[i*2],d.tcFloats[i*2+1]);
+@@ -42,7 +47,12 @@
+             const auto& c=p.gameCalls[ci].callDesc;
+             const uint64_t hash=c.tileCount&&c.tileIndex<d.callTiles.size()?(d.callTiles[c.tileIndex].hdTurfHash?d.callTiles[c.tileIndex].hdTurfHash:d.callTiles[c.tileIndex].tmemHashOrID):0;
+             fprintf(f,"c %u %u %u %u %llx %u %u %u\n",fi,pi,ci,p.transformsIndex,(unsigned long long)hash,c.geometryMode,c.otherMode.H,c.otherMode.L);
+-            if(!p.usesViewport())continue;
++            if(!p.usesViewport()) {
++                auto lum=readLumSprite({c.gameRect.ulx,c.gameRect.uly,c.gameRect.lrx,c.gameRect.lry,int32_t(std::lround(float(c.rdpParams.primDepth.x)*32768))});
++                if(lum.object.object)fprintf(f,"l %08x %.9g %llx\n",lum.object.object,lum.clipW,(unsigned long long)hash);
++                fprintf(f,"r %d %d %d %d %.9g %.9g %.9g %.9g %u %u\n",c.rect.ulx,c.rect.uly,c.rect.lrx,c.rect.lry,float(c.rdpParams.primDepth.x),float(c.rdpParams.primColor.x),float(c.rdpParams.primColor.y),float(c.rdpParams.primColor.z),c.tileIndex,c.triangleCount);
++                continue;
++            }
+             size_t begin=c.hdGenerated?p.gameCalls[ci].meshDesc.faceIndicesStart:cursor;
+             for(unsigned ti=0;ti<c.triangleCount;++ti,begin+=3)
+                 fprintf(f,"f %u %u %u\n",d.faceIndices[begin],d.faceIndices[begin+1],d.faceIndices[begin+2]);
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -29,6 +29,7 @@
+ #include "rt64_application.h"
+ #include "rt64_interpreter.h"
+ #include "rt64_hd_grass.h"
++#include "rt64_hd_collectibles.h"
+ #include "common/rt64_hd_water.h"
+ #include "rt64_hd_model_research.h"
+ #include "rt64_hd_actor.h"
+@@ -1287,7 +1288,7 @@
+         }
+ 
+         const uint32_t hdActorNativeCount=workload.drawData.vertexCount();
+-        if (HD::grass.load() || HD::particles.load() || HD::leaves.load() || HD::water.load() || HD::globoxModel.load() || HD::lyModel.load() || HD::normalMaps.load()) {
++        if (HD::grass.load() || HD::particles.load() || HD::leaves.load() || HD::water.load() || HD::globoxModel.load() || HD::lyModel.load() || HD::normalMaps.load() || std::getenv("RAYMAN2_COLLECTIBLE_RESEARCH")) {
+             // Texture uploads happen later, after GPU framebuffer dependencies. Replay only the
+             // CPU TMEM loads to identify reviewed CI4 turf without changing upload hashes or state.
+             std::array<uint8_t, RDP_TMEM_BYTES> savedTMEM;
+@@ -1310,12 +1311,12 @@
+                         }
+                         for (uint32_t ti = 0; ti < call.tileCount; ++ti) {
+                             auto& tile = workload.drawData.callTiles[call.tileIndex + ti];
+-                            if (projection.type != Projection::Type::Perspective || !tile.valid || tile.tileCopyUsed) continue;
++                            if (!tile.valid || tile.tileCopyUsed || (projection.type != Projection::Type::Perspective && !std::getenv("RAYMAN2_COLLECTIBLE_RESEARCH"))) continue;
+                             const bool ci4=tile.loadTile.fmt==G_IM_FMT_CI && tile.loadTile.siz==G_IM_SIZ_4b;
+                             tile.hdPinkActor=HD::actorPinkTexture(reinterpret_cast<const uint8_t*>(rdp->TMEM),tile.loadTile.fmt,tile.loadTile.siz,tile.loadTile.line,tile.loadTile.tmem,tile.loadTile.palette,tile.sampleWidth,tile.sampleHeight);
+                             if(call.triangleCount<=16)tile.hdMouthOpen=HD::actorTextureMouthOpen(reinterpret_cast<const uint8_t*>(rdp->TMEM),tile.loadTile.fmt,tile.loadTile.siz,tile.loadTile.line,tile.loadTile.tmem,tile.loadTile.palette,tile.sampleWidth,tile.sampleHeight);
+                             const bool waterI4=tile.loadTile.fmt==G_IM_FMT_I && tile.loadTile.siz==G_IM_SIZ_4b;
+-                            if((!ci4 && !waterI4 && !((HD::water.load() || HD::normalMaps.load()) && tile.loadTile.fmt!=G_IM_FMT_YUV && tile.sampleWidth>=8 && tile.sampleHeight>=8)) || tile.rawTMEM || !tile.sampleWidth || !tile.sampleHeight)continue;
++                            if((!ci4 && !waterI4 && !((HD::water.load() || HD::normalMaps.load() || std::getenv("RAYMAN2_COLLECTIBLE_RESEARCH")) && tile.loadTile.fmt!=G_IM_FMT_YUV && tile.sampleWidth>=8 && tile.sampleHeight>=8)) || tile.rawTMEM || !tile.sampleWidth || !tile.sampleHeight)continue;
+                             const uint16_t width=tile.sampleWidth,height=tile.sampleHeight;
+                             const auto hash = TMEMHasher::hash(reinterpret_cast<const uint8_t*>(rdp->TMEM), tile.loadTile, width, height, tile.tlut, TMEMHasher::CurrentHashVersion);
+                             tile.hdTurf = HD::turfTexture(hash);
+@@ -1330,6 +1331,7 @@
+             std::memcpy(rdp->TMEM, savedTMEM.data(), savedTMEM.size());
+             HD::generateTerrainDetails(workload,ext.userConfig->developerMode);
+         }
++        HD::generateLumModels(workload);
+         HD::replaceRaymanModel(workload,*ext.textureCache,hdActorNativeCount,ext.userConfig->developerMode);
+         HD::generatePlanarShadows(workload,hdActorNativeCount,ext.userConfig->developerMode);
+ 
+@@ -1353,7 +1355,7 @@
+                     auto &debuggerDesc = gameCall.debuggerDesc;
+                     auto &meshDesc = gameCall.meshDesc;
+                     auto &shaderDesc = gameCall.shaderDesc;
+-                    lerpDesc.enabled = !callDesc.hdGenerated;
++                    lerpDesc.enabled = !callDesc.hdGenerated || callDesc.hdLumSourceTriangles!=0;
+                     debuggerDesc.highlightColor = 0;
+ 
+ #               if SCRIPT_ENABLED
+@@ -1367,8 +1369,8 @@
+                         }
+                     }
+                     else {
+-                        meshDesc.rawVertexStart = rawVertexIndex;
+-                        rawVertexIndex += callDesc.triangleCount * 3;
++                        if(callDesc.hdLumSourceTriangles)rawVertexIndex+=callDesc.hdLumSourceTriangles*3;
++                        else {meshDesc.rawVertexStart=rawVertexIndex;rawVertexIndex+=callDesc.triangleCount*3;}
+                     }
+ 
+                     shaderDesc.colorCombiner = callDesc.colorCombiner;
+@@ -1523,7 +1525,7 @@
+                     // threshold of 0 and keeps every pixel, as a covered pixel is on a console, with no change to its
+                     // shader. A dithered compare (a random threshold) is left as it was.
+                     interop::RDPParams rdpParams = gameCall.callDesc.rdpParams;
+-                    rdpParams.convertKPad[0]=(callDesc.hdGenerated && (rdpParams.convertKPad[0]==0x50494e4b || rdpParams.convertKPad[0]==0x4d4f5554))?rdpParams.convertKPad[0]:0;rdpParams.convertKPad[1]=0;
++                    rdpParams.convertKPad[0]=(callDesc.hdGenerated && (rdpParams.convertKPad[0]==0x50494e4b || rdpParams.convertKPad[0]==0x4d4f5554 || rdpParams.convertKPad[0]==0x4c554d33))?rdpParams.convertKPad[0]:0;rdpParams.convertKPad[1]=0;
+                     bool waterMaterial=false;
+                     for(uint32_t tile=0;tile<callDesc.tileCount;++tile) waterMaterial|=workload.drawData.callTiles[callDesc.tileIndex+tile].hdWater;
+                     if(HD::water.load() && waterMaterial && proj.type==Projection::Type::Perspective && callDesc.triangleCount>0) {
+--- a/src/shaders/RasterPS.hlsl
++++ b/src/shaders/RasterPS.hlsl
+@@ -409,6 +409,15 @@
+         return false;
+     }
+     
++    if(hdMaterial==0x4c554d33) {
++        float3 normal=normalize(float3(vertexSurfacePosition.xy,abs(vertexSurfacePosition.z)));
++        float light=saturate(dot(normal,normalize(float3(-.3f,.4f,1))));
++        combinerColor.rgb*=.96f+.04f*light;
++        // The volume has two translucent surfaces. Preserve the original total
++        // opacity: (1-a_surface)^2 = 1-a_original, after native alpha tests.
++        if(Blender::usesAlphaBlend(otherMode))combinerColor.a=1-sqrt(max(0,1-saturate(combinerColor.a)));
++    }
++
+     // Add the blender if it can be replicated with simple emulation.
+     Blender::Inputs blInputs;
+     blInputs.blendColor = instanceRDPParams[instanceIndex].blendColor;
+--- a/src/shaders/RasterVS.hlsl
++++ b/src/shaders/RasterVS.hlsl
+@@ -45,6 +45,9 @@
+     oUV = iUV;
+     oSmoothColor = iColor;
+     oFlatColor = iColor;
++    if(instanceRDPParams[materialInstance].convertKPad[0]==0x4c554d33) {
++        oSurfacePosition=iColor.rgb*2-1;oSmoothColor=0;oFlatColor=0;
++    }
+ }
+ 
+ #if defined(DYNAMIC_RENDER_PARAMS)

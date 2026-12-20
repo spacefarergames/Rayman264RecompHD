@@ -316,3 +316,31 @@ if (ctx->r3 == 0) {
     return;
 }
 """
+
+# Collectible rendering: track native world-object context and visual fade distances.
+[[patches.hook]]
+func = "func_800AAA48"
+before_vram = 0x800AAA48
+text = "{ void r2_collectible_object(uint8_t*, gpr); r2_collectible_object(rdram, ctx->r5); }"
+[[patches.hook]]
+func = "func_80092768"
+before_vram = 0x80092768
+text = "{ void r2_collectible_sprite(uint8_t*, recomp_context*); r2_collectible_sprite(rdram, ctx); }"
+[[patches.hook]]
+func = "func_800A865C"
+before_vram = 0x800A879C
+text = "{ gpr r2_collectible_fade(uint8_t*, gpr, gpr, int); ctx->r2=r2_collectible_fade(rdram, ctx->r17, ctx->r2, 1); }"
+[[patches.hook]]
+func = "func_800A865C"
+before_vram = 0x800A87B4
+text = "{ gpr r2_collectible_fade(uint8_t*, gpr, gpr, int); ctx->r2=r2_collectible_fade(rdram, ctx->r17, ctx->r2, 0); }"
+
+[[patches.hook]]
+func = "func_800AAA48"
+before_vram = 0x800AAB84
+text = "{ void r2_collectible_object_end(uint8_t*); r2_collectible_object_end(rdram); }"
+
+[[patches.hook]]
+func = "func_80092768"
+before_vram = 0x80092F6C
+text = "{ void r2_collectible_sprite_end(uint8_t*, recomp_context*); r2_collectible_sprite_end(rdram, ctx); }"

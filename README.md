@@ -23,6 +23,10 @@ Generated normal maps add subtle surface depth and restrained shine without ray 
 ![Fairy Glade with HD textures, normal maps and vegetation](docs/screenshots/fairy-glade-normal-maps-105.jpg)
 ![Pink Uglette in the ending](docs/screenshots/uglette-pink-105.jpg)
 
+## Development update
+
+The local **1.0.6-dev** build adds optional sprite-derived 3D Lums, articulated wings and Original / Extended / Far object visibility. Graphics controls also disable when their parent effect is off. These additions are not in the published 1.0.5 download. See [details and validation](docs/collectibles.md).
+
 ## Download and play
 
 1. Get **Rayman264RecompHD-1.0.5-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
