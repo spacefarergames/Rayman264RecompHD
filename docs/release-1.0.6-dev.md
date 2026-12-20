@@ -7,3 +7,5 @@
 - Native rectangle interpolation, UV orientation, material order and later HUD vertex ranges are preserved. The depth adapter accounts for per-level render scale.
 
 This is a local development build. Read [collectible details and validation](collectibles.md) for the camera-facing model presentation, limits and tests. Final menu-interaction and fresh audio timing checks were interrupted when Computer Use was stopped. Existing saves, settings and the HD texture pack are retained when installing.
+
+Superseded by the [1.0.6 release](release-1.0.6.md); final checks are documented in [release validation](validation-1.0.6.md).

@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def package(runtime, executable, pack, output, version="1.0.6-dev"):
+def package(runtime, executable, pack, output, version="1.0.6"):
     if output.exists():
         raise ValueError("Use a new output folder")
     for name in ['msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
@@ -122,6 +122,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['runtime', 'executable', 'pack', 'output']:
         parser.add_argument('--'+name, type=Path, required=True)
-    parser.add_argument("--version",default="1.0.6-dev")
+    parser.add_argument("--version",default="1.0.6")
     args = parser.parse_args()
     package(args.runtime, args.executable, args.pack, args.output,args.version)
