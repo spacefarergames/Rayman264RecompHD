@@ -1,0 +1,711 @@
+--- a/src/common/rt64_hd_composition.h
++++ b/src/common/rt64_hd_composition.h
+@@ -2,6 +2,17 @@
+ #include <algorithm>
+ #include <cstdint>
+ namespace RT64 { namespace HD {
++// Reviewed full CPU boot images can reappear after playing; live gameplay
++// framebuffers and black transition frames are never admitted by this list.
++inline bool reviewedCPUBootImage(uint64_t hash) {
++    return hash==0x372e9c0748bcf20eULL || hash==0x671924e15562b8c6ULL || hash==0x8f2b5a5f57c09a81ULL || hash==0xe91f404c8a5388a0ULL;
++}
++// A completed asynchronous boot-image replacement needs a present even when
++// the game's static framebuffer bytes and VI registers have not changed.
++inline bool cpuScreenPresentationChanged(uint64_t stableHash,bool enabled,bool ready,uint64_t& selectedHash) {
++    const uint64_t next=!enabled||!stableHash?0:(ready||selectedHash==stableHash?stableHash:0);
++    const bool changed=next!=selectedHash;selectedHash=next;return changed;
++}
+ inline bool acceptsSceneDepth(uint32_t candidate,uint32_t current) {
+     return candidate>current;
+ }
+--- a/src/common/rt64_hd_effects.h
++++ b/src/common/rt64_hd_effects.h
+@@ -12,8 +12,8 @@
+ inline std::atomic<unsigned> effectQuality{1}, audioBufferMs{80};
+ inline std::atomic<unsigned> compatibilityMode{0};
+ inline std::atomic<float> terrainCpuMs{0},actorCpuMs{0};
+-inline std::atomic<bool> raymanModel{true},globoxModel{true},henchmanModel{true},razorbeardModel{true},lyModel{true};
+-inline std::atomic<bool> planarShadows{true},planarWorld{true};
++inline std::atomic<bool> raymanModel{true},globoxModel{true},henchmanModel{false},razorbeardModel{true},lyModel{true};
++inline std::atomic<bool> planarShadows{true},planarWorld{true},waterReactive{true};
+ inline std::atomic<float> planarStrength{.35f},planarSoftness{.6f};
+ inline std::atomic<bool> compatibilityRecommended{false},enhancedUnavailable{false};
+ inline bool compatibilityActive(bool enhancedAvailable=true) {return chooseCompatibility(compatibilityMode.load(),compatibilityRecommended.load(),enhancedAvailable && !enhancedUnavailable.load());}
+--- /dev/null
++++ b/src/common/rt64_hd_water.h
+@@ -0,0 +1,47 @@
++#pragma once
++#include <array>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++namespace RT64 { namespace HD {
++using WaterPosition=std::array<float,3>;
++using WaterUV=std::array<float,2>;
++struct WaterContact {bool valid=false;WaterUV uv{};std::array<float,3> metric{};float distance=1e9f,vertical=1e9f;};
++// Project a nearby actor onto a visible water triangle. The UV metric retains
++// physical ripple size under nonuniform texture scaling; camera data is absent.
++inline WaterContact waterContact(const WaterPosition& player,const std::array<WaterPosition,3>& p,const std::array<WaterUV,3>& uv) {
++    WaterContact out;const float ax=p[1][0]-p[0][0],ay=p[1][1]-p[0][1],bx=p[2][0]-p[0][0],by=p[2][1]-p[0][1];
++    const float det=ax*by-ay*bx;if(std::abs(det)<1e-7f)return out;
++    const float px=player[0]-p[0][0],py=player[1]-p[0][1];
++    const float u=(px*by-py*bx)/det,v=(ax*py-ay*px)/det;
++    std::array<float,3> weights{1-u-v,u,v};
++    if(u<0 || v<0 || u+v>1) {
++        float best=1e20f;
++        for(int a=0;a<3;++a) {
++            const int b=(a+1)%3;const float dx=p[b][0]-p[a][0],dy=p[b][1]-p[a][1];
++            const float t=std::clamp(((player[0]-p[a][0])*dx+(player[1]-p[a][1])*dy)/std::max(dx*dx+dy*dy,1e-8f),0.0f,1.0f);
++            const float qx=p[a][0]+t*dx-player[0],qy=p[a][1]+t*dy-player[1];const float distance=qx*qx+qy*qy;
++            if(distance<best){best=distance;weights={};weights[a]=1-t;weights[b]=t;}
++        }
++    }
++    WaterPosition point{};for(int i=0;i<3;++i)for(int k=0;k<3;++k)point[k]+=weights[i]*p[i][k];
++    out.distance=std::hypot(point[0]-player[0],point[1]-player[1]);out.vertical=std::abs(player[2]-point[2]);
++    if(out.distance>.85f || out.vertical>1.4f)return out;
++    const float au=uv[1][0]-uv[0][0],av=uv[1][1]-uv[0][1],bu=uv[2][0]-uv[0][0],bv=uv[2][1]-uv[0][1];
++    const float d=au*bv-av*bu;if(std::abs(d)<1e-7f)return out;
++    const float xu=(ax*bv-bx*av)/d,yu=(ay*bv-by*av)/d,xv=(bx*au-ax*bu)/d,yv=(by*au-ay*bu)/d;
++    out.metric={xu*xu+yu*yu,xu*xv+yu*yv,xv*xv+yv*yv};
++    for(int i=0;i<3;++i)for(int k=0;k<2;++k)out.uv[k]+=weights[i]*uv[i][k];
++    out.valid=std::isfinite(out.metric[0]+out.metric[1]+out.metric[2]);return out;
++}
++struct WaterMotion {WaterPosition previous{};float time=0,strength=0;uint64_t frame=0;bool initialized=false;};
++inline float updateWaterMotion(WaterMotion& state,const WaterPosition& p,float time,uint64_t frame) {
++    if(state.initialized && state.frame==frame)return state.strength;
++    if(state.initialized) {
++        const float elapsed=std::max(time-state.time,.001f);const float distance=std::hypot(p[0]-state.previous[0],p[1]-state.previous[1]);
++        const float target=distance<6?std::clamp(distance/elapsed/3,0.0f,1.0f):0;
++        state.strength=distance<6?state.strength+(target-state.strength)*(1-std::exp(-std::min(elapsed,.25f)*10)):0;
++    }
++    state.previous=p;state.time=time;state.frame=frame;state.initialized=true;return state.strength;
++}
++} }
+--- a/src/hle/rt64_hd_actor.h
++++ b/src/hle/rt64_hd_actor.h
+@@ -12,6 +12,7 @@
+ #include <map>
+ #include <array>
+ #include <cmath>
++#include <limits>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -20,13 +21,16 @@
+     std::array<float,3> position{},normal{};
+     std::array<float,2> uv{};
+     std::array<uint16_t,4> joints{};
+-    std::array<float,4> weights{};
++    std::array<float,4> weights{},mouthWeights{};
++    std::array<uint16_t,4> mouthJoints{};
++    float mouthWeight=0,deformationWeight=-1;
+ };
+-struct ActorSection { int texture=-1,sourceMesh=-1,nativeSide=0;std::array<float,3> nativeDeformationScale{1,1,1};std::vector<std::array<float,5>> nativeReference;std::array<float,4> color{1,1,1,1};std::vector<ActorVertex> vertices;std::vector<uint32_t> indices; };
++struct ActorSection { bool nativeMaterial=false;uint32_t nativeDrawVertices=0;int texture=-1,sourceMesh=-1,nativeSide=0;std::array<float,3> nativeDeformationScale{1,1,1};std::vector<std::array<float,5>> nativeReference;std::array<float,4> color{1,1,1,1};std::vector<ActorVertex> vertices;std::vector<uint32_t> indices; };
+ struct ActorProfile {
+-    std::string name;bool raymanHead=false,rigid=false;uint32_t maxVertices=0;float positionTolerance=4,deformationWeight=1;int32_t matrixOffset=INT32_MAX;
++    std::string name;bool raymanHead=false,rigid=false;uint32_t maxVertices=0;float positionTolerance=4,deformationWeight=1,commonAnchorMaxZ=std::numeric_limits<float>::max();int32_t matrixOffset=INT32_MAX;
+     std::vector<std::array<float,5>> reference;
+     std::vector<bool> uvMask;
++    std::vector<uint32_t> nativeRetainedDrawVertices;
+     std::vector<ActorSection> sections;
+ };
+ struct ActorImage { std::vector<uint8_t> png;unsigned width=0,height=0; };
+@@ -53,12 +57,14 @@
+             }
+             for(const auto& p:doc.at("profiles")) {
+                 ActorProfile profile;profile.name=p.at("name");profile.raymanHead=id=="rayman" && profile.name=="head";profile.matrixOffset=p.value("matrixOffset",INT32_MAX);profile.rigid=p.value("rigid",false);profile.maxVertices=p.value("maxVertices",0U);profile.deformationWeight=std::clamp(p.value("deformationWeight",1.0f),0.0f,1.0f);
++                profile.commonAnchorMaxZ=p.value("commonAnchorMaxZ",std::numeric_limits<float>::max());
++                profile.nativeRetainedDrawVertices=p.value("nativeRetainedDrawVertices",std::vector<uint32_t>{});
+                 profile.reference=p.at("reference").get<std::vector<std::array<float,5>>>();
+                 profile.uvMask=p.at("uvMask").get<std::vector<bool>>();
+                 if(profile.reference.size()<4||profile.reference.size()>512||profile.uvMask.size()!=profile.reference.size())throw std::runtime_error("invalid native cage");
+                 for(const auto& vertex:profile.reference)for(int k=0;k<3;++k)profile.positionTolerance=std::max(profile.positionTolerance,std::abs(vertex[k])*.02f);
+                 for(const auto& s:p.at("sections")) {
+-                    ActorSection section;section.texture=s.at("texture");
++                    ActorSection section;section.texture=s.at("texture");section.nativeMaterial=s.value("nativeMaterial",false);section.nativeDrawVertices=s.value("nativeDrawVertices",0U);
+                     section.nativeDeformationScale=s.value("nativeDeformationScale",std::array<float,3>{1,1,1});for(float scale:section.nativeDeformationScale)if(!std::isfinite(scale)||scale<=0||scale>20)throw std::runtime_error("invalid face scale");section.sourceMesh=s.value("sourceMesh",-1);section.nativeSide=s.value("nativeSide",0);section.nativeReference=s.value("nativeReference",std::vector<std::array<float,5>>{});
+                     if(!section.nativeReference.empty() && section.nativeReference.size()!=6 && section.nativeReference.size()!=9)throw std::runtime_error("invalid native face reference");
+                     section.color=s.at("color").get<std::array<float,4>>();
+@@ -67,6 +73,13 @@
+                         ActorVertex vertex;
+                         vertex.position=v.at("position").get<std::array<float,3>>();vertex.normal=v.at("normal").get<std::array<float,3>>();
+                         vertex.uv=v.at("uv").get<std::array<float,2>>();vertex.joints=v.at("joints").get<std::array<uint16_t,4>>();vertex.weights=v.at("weights").get<std::array<float,4>>();
++                        vertex.mouthWeight=std::clamp(v.value("mouthWeight",0.0f),0.0f,1.0f);
++                        vertex.deformationWeight=v.contains("deformationWeight")?std::clamp(v.at("deformationWeight").get<float>(),0.0f,1.0f):-1.0f;
++                        if(vertex.mouthWeight>.0001f) {
++                            vertex.mouthJoints=v.at("mouthJoints").get<std::array<uint16_t,4>>();vertex.mouthWeights=v.at("mouthWeights").get<std::array<float,4>>();
++                            float total=0;for(int k=0;k<4;++k){if(vertex.mouthJoints[k]>=6||vertex.mouthWeights[k]<0||!std::isfinite(vertex.mouthWeights[k]))throw std::runtime_error("invalid mouth driver");total+=vertex.mouthWeights[k];}
++                            if(std::abs(total-1)>.001f)throw std::runtime_error("invalid mouth weights");
++                        }
+                         float sum=0;
+                         for(int k=0;k<4;++k){if(vertex.joints[k]>=(section.nativeReference.empty()?profile.reference.size():section.nativeReference.size())||!std::isfinite(vertex.weights[k])||vertex.weights[k]<0)throw std::runtime_error("invalid deformation binding");sum+=vertex.weights[k];}
+                         if(std::abs(sum-1)>0.001f)throw std::runtime_error("unnormalized deformation weights");
+@@ -121,11 +134,10 @@
+     return t*t*(3-2*t);
+ }
+ 
+-inline bool emitNativeFace(Workload& workload,const ActorProfile& profile,const ActorSection& section,
+-    const std::vector<uint32_t>& native,const std::vector<uint32_t>& actual,const DrawCall& source,bool debugPositions,const ActorAsset& asset,GameCall& call) {
+-    const auto& reference=section.nativeReference;
+-    if(reference.size()!=actual.size() || reference.empty() || source.tileCount==0)return false;
+-    auto& d=workload.drawData;
++inline bool mapNativeFace(const ActorProfile& profile,const std::vector<std::array<float,5>>& reference,
++    const std::vector<uint32_t>& native,const std::vector<uint32_t>& actual,const DrawData& d,std::array<uint32_t,32>& mapped,float& cost) {
++    if(reference.empty() || reference.size()!=actual.size() || reference.size()>32)return false;
++    cost=0;
+     struct Assignment {float cost;uint32_t reference,actual;};
+     std::vector<Assignment> candidates;
+     for(uint32_t i=0;i<reference.size();++i) {
+@@ -143,10 +155,20 @@
+         for(uint32_t j=0;j<actual.size();++j){float cost=0;for(int k=0;k<3;++k){float delta=expected[k]-d.posFloats[actual[j]*3+k];cost+=delta*delta;}candidates.push_back({cost,i,j});}
+     }
+     std::sort(candidates.begin(),candidates.end(),[](auto a,auto b){if(a.cost!=b.cost)return a.cost<b.cost;return a.reference==b.reference?a.actual<b.actual:a.reference<b.reference;});
+-    std::array<uint32_t,32> mapped{};std::array<bool,32> assigned{},used{};
++    std::array<bool,32> assigned{},used{};
+     for(auto candidate:candidates)if(!assigned[candidate.reference] && !used[candidate.actual]) {
+-        mapped[candidate.reference]=actual[candidate.actual];assigned[candidate.reference]=used[candidate.actual]=true;
+-    }
++        mapped[candidate.reference]=actual[candidate.actual];assigned[candidate.reference]=used[candidate.actual]=true;cost+=candidate.cost;
++    }
++    cost/=float(reference.size());return true;
++}
++
++inline bool emitNativeFace(Workload& workload,const ActorProfile& profile,const ActorSection& section,
++    const std::vector<uint32_t>& native,const std::vector<uint32_t>& actual,const DrawCall& source,bool debugPositions,const ActorAsset& asset,GameCall& call) {
++    const auto& reference=section.nativeReference;
++    if(reference.size()!=actual.size() || reference.empty() || ((section.nativeSide!=0||section.nativeMaterial) && source.tileCount==0))return false;
++    auto& d=workload.drawData;
++    std::array<uint32_t,32> mapped{};float mappingCost=0;
++    if(!mapNativeFace(profile,reference,native,actual,d,mapped,mappingCost))return false;
+     const auto anchor=actual[0];const auto world=d.worldIndices[anchor],transform=d.viewProjIndices[anchor];
+     const uint32_t start=d.vertexCount();
+     std::array<float,3> translation{};
+@@ -160,9 +182,9 @@
+             color[3]+=v.weights[j]*d.normColBytes[index*4+3];
+             for(int k=0;k<2;++k)uv[k]+=v.weights[j]*d.tcFloats[index*2+k];
+         }
+-        if(section.nativeSide!=0) {
++        if(section.nativeSide!=0||section.nativeMaterial) {
+             const auto& tile=d.callTiles[source.tileIndex];
+-            uv=actorEyeUV(uv[0],uv[1],float(tile.sampleWidth),float(tile.sampleHeight));
++            if(section.nativeSide!=0)uv=actorEyeUV(uv[0],uv[1],float(tile.sampleWidth),float(tile.sampleHeight));
+         } else {
+             // The source mouth cavity, teeth and tongue share their HD atlas.
+             // Native UVs belong to the low-poly lip patch, not the cavity wall.
+@@ -185,7 +207,7 @@
+     desc.minWorldMatrix=desc.maxWorldMatrix=world;desc.coverPossible=desc.coversViewport=false;desc.extendedFlags={};desc.extendedType=DrawExtendedType::None;
+     // Retain the original material, animated UVs, TLUT, fog and opacity. This call
+     // is placed directly after the source draw, before another TMEM load can run.
+-    if(section.nativeSide==0) {
++    if(section.nativeSide==0 && !section.nativeMaterial) {
+         const bool twoCycle=source.otherMode.cycleType()==G_CYC_2CYCLE;
+         desc.colorCombiner=actorMaterialCombiner(twoCycle);
+         desc.otherMode.H=(twoCycle?G_CYC_2CYCLE:G_CYC_1CYCLE)|G_TP_PERSP|G_TF_BILERP|G_CD_DISABLE|G_AD_DISABLE;
+@@ -292,6 +314,31 @@
+             }
+         }
+     }while(pruned);
++    struct MouthDriver {std::array<std::array<float,3>,6> delta{};std::array<float,3> common{},scale{};std::vector<uint32_t> actual;float score=std::numeric_limits<float>::max();};
++    std::unordered_map<uint16_t,MouthDriver> mouths;
++    if(asset.slot==0) {
++        uint32_t faceCursor=uint32_t(workload.drawRanges.faceIndices.first);
++        for(uint32_t fi=0;fi<workload.fbPairCount;++fi)for(uint32_t pi=0;pi<workload.fbPairs[fi].projectionCount;++pi) {
++            const auto& projection=workload.fbPairs[fi].projections[pi];
++            for(uint32_t ci=0;ci<projection.gameCallCount;++ci) {
++                const auto& source=projection.gameCalls[ci].callDesc;if(source.hdGenerated||!projection.usesViewport())continue;
++                const uint32_t first=faceCursor;faceCursor+=source.triangleCount*3;
++                if(source.triangleCount>16||!source.triangleCount)continue;
++                const auto world=d.worldIndices[d.faceIndices[first]];auto found=matched.find(world);
++                if(found==matched.end()||!found->second->raymanHead)continue;
++                std::vector<uint32_t> actual;bool mixed=false;
++                for(uint32_t k=0;k<source.triangleCount*3;++k){const auto id=d.faceIndices[first+k];mixed|=d.worldIndices[id]!=world;actual.push_back(id);}
++                std::sort(actual.begin(),actual.end());actual.erase(std::unique(actual.begin(),actual.end()),actual.end());if(mixed||actual.size()!=6)continue;
++                for(const auto& section:found->second->sections)if(section.nativeReference.size()==6&&section.nativeSide==0) {
++                    std::array<uint32_t,32> mapped{};float cost=0;
++                    if(!mapNativeFace(*found->second,section.nativeReference,worldVertices[world],actual,d,mapped,cost))continue;
++                    auto& driver=mouths[world];if(cost>=driver.score)continue;
++                    driver.score=cost;driver.scale=section.nativeDeformationScale;driver.common={};driver.actual=actual;
++                    for(int i=0;i<6;++i)for(int k=0;k<3;++k){driver.delta[i][k]=d.posFloats[mapped[i]*3+k]-section.nativeReference[i][k];driver.common[k]+=driver.delta[i][k]/6.0f;}
++                }
++            }
++        }
++    }
+     uint32_t extra=0;
+     for(auto& entry:matched)for(auto& section:entry.second->sections)if(!(entry.second->raymanHead && section.sourceMesh>=4 && section.sourceMesh<=14 && section.nativeReference.empty()))extra+=uint32_t(section.vertices.size());
+     reserveHDVertices(d,d.vertexCount()+extra);
+@@ -325,14 +372,20 @@
+                                 const uint32_t inserted=projection.gameCallCount;projection.addGameCall(face);++pair.gameCallCount;
+                                 projection.gameCalls[ci].callDesc.hdHiddenNative=true;actorInsertions[ci].push_back(inserted);
+                             }
+-                            break;
+                         }
+                         // Preserve an unrecognized native facial draw in full.
+                         continue;
+                     }
+                 }
++                std::unordered_map<uint16_t,std::unordered_set<uint32_t>> callVertices;
++                if(asset.slot==1)for(uint32_t k=0;k<source.triangleCount*3;++k){const auto id=d.faceIndices[first+k];callVertices[d.worldIndices[id]].insert(id);}
++                const auto keepsNativeMaterial=[&](uint16_t world) {
++                    auto found=matched.find(world);if(found==matched.end())return true;
++                    const auto& retained=found->second->nativeRetainedDrawVertices;
++                    return std::find(retained.begin(),retained.end(),uint32_t(callVertices[world].size()))!=retained.end();
++                };
+                 if(asset.slot!=0 && source.triangleCount && first+source.triangleCount*3<=d.faceIndices.size()) {
+-                    const auto kept=actorRetainedTriangles(d.faceIndices,d.worldIndices,first,source.triangleCount,[&](uint16_t world){return matched.count(world)!=0;});
++                    const auto kept=actorRetainedTriangles(d.faceIndices,d.worldIndices,first,source.triangleCount,[&](uint16_t world){return matched.count(world)!=0 && !keepsNativeMaterial(world);});
+                     if(!kept.empty() && kept.size()<source.triangleCount*3) {
+                         GameCall retained=projection.gameCalls[ci];auto& desc=retained.callDesc;
+                         desc.hdGenerated=true;desc.hdHiddenNative=false;desc.loadCount=0;
+@@ -349,19 +402,20 @@
+                     const uint16_t world=d.worldIndices[a];
+                     auto match=matched.find(world);
+                     if(match==matched.end()||d.worldIndices[b]!=world||d.worldIndices[c]!=world)continue;
++                    if(keepsNativeMaterial(world))continue;
+                     if(emitted.insert(world).second) {
+                         const auto& p=*match->second;const auto& native=worldVertices[world];
+                         const uint32_t anchor=native[0];const uint16_t transform=d.viewProjIndices[anchor];
+                         std::array<float,3> common{};unsigned commonCount=0;
+                         if(p.deformationWeight<1) {
+-                            for(size_t i=0;i<std::min(native.size(),p.reference.size());++i)if(p.uvMask[i]) {
++                            for(size_t i=0;i<std::min(native.size(),p.reference.size());++i)if(p.uvMask[i] && p.reference[i][2]<=p.commonAnchorMaxZ) {
+                                 for(int k=0;k<3;++k)common[k]+=d.posFloats[native[i]*3+k]-p.reference[i][k];
+                                 ++commonCount;
+                             }
+                             if(commonCount)for(auto& value:common)value/=float(commonCount);
+                         }
+                         for(const auto& section:p.sections) {
+-                            if(p.raymanHead && section.sourceMesh>=3 && section.sourceMesh<=14)continue;
++                            if(p.raymanHead && (!section.nativeReference.empty() || (section.sourceMesh>=3 && section.sourceMesh<=14)))continue;
+                             float opacity=section.color[3];
+                             const bool lid=p.raymanHead&&(section.sourceMesh==9||section.sourceMesh==10||section.sourceMesh==13||section.sourceMesh==14);
+                             if(lid)opacity=nativeEyelidClosure(p,native,d,section.sourceMesh==9||section.sourceMesh==10);
+@@ -373,11 +427,22 @@
+                             const bool nativeLighting=d.lightCounts[anchor] && !std::getenv("RAYMAN2_MODEL_UNLIT");
+                             for(const auto& v:section.vertices) {
+                                 std::array<float,3> position=v.position;
+-                                for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*actorDeformationOffset(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k],common[k],p.deformationWeight);
++                                for(int j=0;j<4;++j)for(int k=0;k<3;++k)position[k]+=v.weights[j]*actorDeformationOffset(d.posFloats[native[v.joints[j]]*3+k]-p.reference[v.joints[j]][k],common[k],v.deformationWeight>=0?v.deformationWeight:p.deformationWeight);
++                                if(v.mouthWeight>.0001f) {
++                                    auto driver=mouths.find(world);
++                                    if(driver!=mouths.end())for(int k=0;k<3;++k) {
++                                        float delta=0;for(int j=0;j<4;++j){const auto& mouth=driver->second;delta+=v.mouthWeights[j]*(mouth.common[k]+mouth.scale[k]*(mouth.delta[v.mouthJoints[j]][k]-mouth.common[k]));}
++                                        position[k]+=v.mouthWeight*(delta-(position[k]-v.position[k]));
++                                    }
++                                }
+                                 d.posFloats.insert(d.posFloats.end(),position.begin(),position.end());d.velFloats.insert(d.velFloats.end(),{0,0,0});
+                                 float width=1,height=1;
+                                 if(section.texture>=0){width=float(asset.images[section.texture].width);height=float(asset.images[section.texture].height);}
+-                                d.tcFloats.insert(d.tcFloats.end(),{v.uv[0]*width,v.uv[1]*height});d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
++                                if(section.nativeMaterial) {
++                                    std::array<float,2> uv{};for(int j=0;j<4;++j)for(int k=0;k<2;++k)uv[k]+=v.weights[j]*d.tcFloats[native[v.joints[j]]*2+k];
++                                    d.tcFloats.insert(d.tcFloats.end(),uv.begin(),uv.end());
++                                }else d.tcFloats.insert(d.tcFloats.end(),{v.uv[0]*width,v.uv[1]*height});
++                                d.tcVelFloats.insert(d.tcVelFloats.end(),{0,0});
+                                 if(nativeLighting) {
+                                     // Rayman's native light directions are prepared for
+                                     // each quantized part. Transport its animated cage
+@@ -425,6 +490,13 @@
+                                 rdp.lrs=float(im.width-1);rdp.lrt=float(im.height-1);rdp.cms=rdp.cmt=G_TX_WRAP;rdp.masks=int(im.width);rdp.maskt=int(im.height);rdp.nativeSampler=actorPngSampler();
+                                 d.rdpTiles.push_back(rdp);d.gpuTiles.emplace_back();
+                             }else{desc.tileCount=0;desc.textureOn=0;desc.colorCombiner.L=0x00ffffff;desc.colorCombiner.H=0xfffe793c;}
++                            if(section.nativeMaterial) {
++                                // Keep the game's talking texture, UV chart, palette,
++                                // fog and blend state on the fitted HD mouth surface.
++                                desc.colorCombiner=source.colorCombiner;desc.otherMode=source.otherMode;
++                                desc.tileIndex=source.tileIndex;desc.tileCount=source.tileCount;desc.textureOn=source.textureOn;
++                                desc.rdpParams=source.rdpParams;
++                            }
+                             call.meshDesc.faceIndicesStart=uint32_t(d.faceIndices.size());
+                             for(auto i:section.indices)d.faceIndices.push_back(start+i);
+                             const uint32_t inserted=projection.gameCallCount;projection.addGameCall(call);++pair.gameCallCount;actorInsertions[ci].push_back(inserted);
+--- a/src/hle/rt64_hd_grass.h
++++ b/src/hle/rt64_hd_grass.h
+@@ -15,7 +15,7 @@
+ // Reviewed leaf/grass profiles and UV masks come from the supplied HD pack.
+ inline bool turfTexture(uint64_t hash) {auto* p=plantProfile(hash);return p&&p->kind==PlantKind::Grass;}
+ inline bool leafTexture(uint64_t hash) {auto* p=plantProfile(hash);return p&&p->kind!=PlantKind::Grass;}
+-inline bool waterTexture(uint64_t hash) { return hash==0xe2fdff288d675b04ULL || hash==0xef5003f2341b695cULL || hash==0x666362f881a3120eULL || hash==0xad07cf695b335876ULL; }
++inline bool waterTexture(uint64_t hash) { return hash==0xe2fdff288d675b04ULL || hash==0xef5003f2341b695cULL || hash==0x666362f881a3120eULL || hash==0xad07cf695b335876ULL || hash==0x572df6cda6a69b85ULL || hash==0x6f0bcb755fc3df76ULL || hash==0x7741e5ed5a3318eeULL || hash==0x849c1c898404e026ULL; }
+ inline uint32_t grassHash(int x, int y, int z=0) {
+     uint32_t h = uint32_t(x)*0x8da6b343U ^ uint32_t(y)*0xd8163841U ^ uint32_t(z)*0xcb1ab31fU;
+     h ^= h >> 16; h *= 0x7feb352dU; h ^= h >> 15; h *= 0x846ca68bU; return h ^ (h >> 16);
+--- a/src/hle/rt64_hd_model_research.h
++++ b/src/hle/rt64_hd_model_research.h
+@@ -10,8 +10,14 @@
+     if(!directory)return;
+     static const auto began=std::chrono::steady_clock::now();
+     static int last=-1;
+-    const int slot=int(std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count()/10);
+-    if(slot==last||slot>=16)return;
++    const char* intervalEnv=std::getenv("RAYMAN2_MODEL_RESEARCH_INTERVAL_MS");
++    const char* beginEnv=std::getenv("RAYMAN2_MODEL_RESEARCH_START_MS");
++    const int interval=intervalEnv?std::max(100,std::atoi(intervalEnv)):10000;
++    const int begin=beginEnv?std::max(0,std::atoi(beginEnv)):0;
++    const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count();
++    if(elapsed<begin)return;
++    const int slot=int((elapsed-begin)/interval);
++    if(slot==last||slot>=(intervalEnv?512:16))return;
+     last=slot;
+     auto path=std::filesystem::path(directory)/("draw-"+std::to_string(slot)+".txt");
+     FILE* f=fopen(path.string().c_str(),"w");if(!f)return;
+--- a/src/hle/rt64_hd_planar_shadow.h
++++ b/src/hle/rt64_hd_planar_shadow.h
+@@ -6,6 +6,7 @@
+ namespace RT64 { namespace HD {
+ // A bounded raster decal pass. Project compact native meshes onto actual floor
+ // triangles, clip to their edges, and interpolate coverage across an outer ring.
++// Large level meshes contribute bounded spatial clusters of vertical surfaces.
+ // No ray-tracing device, BVH, readback or scene-depth reconstruction is involved.
+ inline void generatePlanarShadows(Workload& workload,uint32_t nativeCount,bool debugPositions=false) {
+     if(!planarShadows.load() || planarStrength.load()<=0)return;
+@@ -19,7 +20,7 @@
+         actor.insert(group.first);body|=profile.name=="body";if(profile.name=="body")bodyWorld=group.first;break;
+     }
+     if(!body)actor.clear();
+-    uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),emitted=0,castersTotal=0,blobs=0,receiverCount=0,casterCount=0,cameraCount=0;
++    uint32_t cursor=uint32_t(workload.drawRanges.faceIndices.first),emitted=0,castersTotal=0,blobs=0,receiverCount=0,casterCount=0,cameraCount=0,levelCasterCount=0;
+     for(uint32_t fi=0;fi<workload.fbPairCount;++fi) {
+         auto& pair=workload.fbPairs[fi];const bool already=pair.hdPlanarGenerated;pair.hdPlanarGenerated=true;
+         Camera camera{};bool haveCamera=false;
+@@ -38,8 +39,9 @@
+         cameraCount+=haveCamera;
+         const uint32_t originalCount=pair.projectionCount;
+         struct Receiver {std::array<ShadowPoint,3> tri;uint16_t world,t;hlslpp::float4x4 inverse;};
+-        struct Caster {uint16_t world;std::vector<ShadowPoint> points;ShadowPoint center;float distance,radius;bool rayman;};
++        struct Caster {uint16_t world;std::vector<ShadowPoint> points;ShadowPoint center;float distance,radius;bool rayman;bool level=false;};
+         std::vector<Receiver> receivers;std::unordered_map<uint16_t,std::vector<ShadowPoint>> points;
++        std::map<std::tuple<uint16_t,int,int>,std::vector<ShadowPoint>> levelPoints;
+         std::vector<std::pair<uint32_t,uint32_t>> blobCalls;
+         DrawCall source{};uint32_t insertion=0;uint16_t transform=0;
+         ShadowPoint actorAnchor{camera.player[0],camera.player[1],camera.player[2]};
+@@ -101,9 +103,18 @@
+                         unlit&=d.lightCounts[ids[k]]==0;
+                         if(scene && (call.otherMode.zUpd() || actor.count(world)))points[world].push_back(tri[k]);
+                     }
+-                    if(!scene || !call.otherMode.zUpd() || actor.count(world) || receivers.size()>=512)continue;
++                    if(scene && planarWorld.load() && call.otherMode.zUpd() && !call.otherMode.forceBlend() && !actor.count(world) && native[world].size()>=256) {
++                        const float cx=(tri[0].x+tri[1].x+tri[2].x)/3,cy=(tri[0].y+tri[1].y+tri[2].y)/3,cz=(tri[0].z+tri[1].z+tri[2].z)/3;
++                        const auto a=hlslpp::float3(tri[1].x-tri[0].x,tri[1].y-tri[0].y,tri[1].z-tri[0].z),b=hlslpp::float3(tri[2].x-tri[0].x,tri[2].y-tri[0].y,tri[2].z-tri[0].z);
++                        const auto normal=hlslpp::cross(a,b);const float length=std::sqrt(float(hlslpp::dot(normal,normal)));
++                        if(length>.006f && std::abs(float(normal.z))/length<.60f && std::hypot(cx-actorAnchor.x,cy-actorAnchor.y)<30 && std::abs(cz-actorAnchor.z)<6) {
++                            const auto key=std::make_tuple(world,int(std::floor(cx/4)),int(std::floor(cy/4)));
++                            if(levelPoints.size()<96 || levelPoints.count(key)) {auto& cluster=levelPoints[key];if(cluster.size()<96)cluster.insert(cluster.end(),tri.begin(),tri.end());}
++                        }
++                    }
++                    if(!scene || !call.otherMode.zUpd() || actor.count(world) || receivers.size()>=1024)continue;
+                     const float cx=(tri[0].x+tri[1].x+tri[2].x)/3,cy=(tri[0].y+tri[1].y+tri[2].y)/3;
+-                    if(std::hypot(cx-actorAnchor.x,cy-actorAnchor.y)>24)continue;
++                    if(std::hypot(cx-actorAnchor.x,cy-actorAnchor.y)>36)continue;
+                     const auto a=hlslpp::float3(tri[1].x-tri[0].x,tri[1].y-tri[0].y,tri[1].z-tri[0].z);
+                     const auto b=hlslpp::float3(tri[2].x-tri[0].x,tri[2].y-tri[0].y,tri[2].z-tri[0].z);
+                     const auto n=hlslpp::cross(a,b);const float length=std::sqrt(float(hlslpp::dot(n,n)));
+@@ -124,11 +135,16 @@
+                 }
+             }
+         }
++        if(receivers.size()>512) {
++            const auto distance=[&](const Receiver& receiver){float x=0,y=0;for(const auto& p:receiver.tri){x+=p.x/3;y+=p.y/3;}return (x-actorAnchor.x)*(x-actorAnchor.x)+(y-actorAnchor.y)*(y-actorAnchor.y);};
++            std::stable_sort(receivers.begin(),receivers.end(),[&](const auto& a,const auto& b){return distance(a)<distance(b);});receivers.resize(512);
++        }
+         receiverCount+=uint32_t(receivers.size());
+         if(!haveCamera || receivers.empty() || insertion==0)continue;
+         std::vector<Caster> casters;
+         for(auto& entry:points) {
+             auto& ps=entry.second;
++            if(ps.size()>2048)continue;
+             std::sort(ps.begin(),ps.end(),[](auto a,auto b){if(a.x!=b.x)return a.x<b.x;if(a.y!=b.y)return a.y<b.y;return a.z<b.z;});
+             ps.erase(std::unique(ps.begin(),ps.end(),[](auto a,auto b){return std::abs(a.x-b.x)<1e-5f && std::abs(a.y-b.y)<1e-5f && std::abs(a.z-b.z)<1e-5f;}),ps.end());
+             if(ps.size()<4 || ps.size()>2048)continue;
+@@ -136,9 +152,22 @@
+             for(auto p:ps){lo.x=std::min(lo.x,p.x);lo.y=std::min(lo.y,p.y);lo.z=std::min(lo.z,p.z);hi.x=std::max(hi.x,p.x);hi.y=std::max(hi.y,p.y);hi.z=std::max(hi.z,p.z);}
+             ShadowPoint center{(lo.x+hi.x)*.5f,(lo.y+hi.y)*.5f,(lo.z+hi.z)*.5f};
+             const float distance=std::hypot(center.x-actorAnchor.x,center.y-actorAnchor.y);const bool rayman=actor.count(entry.first)!=0;
+-            if(!rayman && (!planarWorld.load() || (ps.size()<=4 && hi.z-lo.z>.15f) || hi.x-lo.x>8 || hi.y-lo.y>8 || distance>18))continue;
++            if(!rayman && (!planarWorld.load() || (ps.size()<=4 && hi.z-lo.z>.15f) || hi.x-lo.x>12 || hi.y-lo.y>12 || distance>24))continue;
+             casters.push_back({entry.first,std::move(ps),center,distance,std::hypot(hi.x-lo.x,hi.y-lo.y)*.5f+(hi.z-lo.z)*.4f,rayman});
+         }
++        std::vector<Caster> levelCasters;
++        for(auto& cluster:levelPoints) {
++            auto& ps=cluster.second;if(ps.size()<3)continue;
++            ShadowPoint lo{1e9f,1e9f,1e9f},hi{-1e9f,-1e9f,-1e9f};
++            for(const auto& p:ps){lo.x=std::min(lo.x,p.x);lo.y=std::min(lo.y,p.y);lo.z=std::min(lo.z,p.z);hi.x=std::max(hi.x,p.x);hi.y=std::max(hi.y,p.y);hi.z=std::max(hi.z,p.z);}
++            if(hi.z-lo.z<.2f || hi.z-lo.z>10)continue;
++            ShadowPoint center{(lo.x+hi.x)*.5f,(lo.y+hi.y)*.5f,(lo.z+hi.z)*.5f};
++            levelCasters.push_back({std::get<0>(cluster.first),std::move(ps),center,std::hypot(center.x-actorAnchor.x,center.y-actorAnchor.y),std::hypot(hi.x-lo.x,hi.y-lo.y)*.5f+(hi.z-lo.z)*.4f,false,true});
++        }
++        std::stable_sort(levelCasters.begin(),levelCasters.end(),[](const auto& a,const auto& b){return a.distance<b.distance;});
++        const size_t levelLimit=effectiveQuality()==0?4:(effectiveQuality()==1?8:12);if(levelCasters.size()>levelLimit)levelCasters.resize(levelLimit);
++        levelCasterCount+=uint32_t(levelCasters.size());
++        for(auto& caster:levelCasters)casters.push_back(std::move(caster));
+         std::sort(casters.begin(),casters.end(),[](const auto& a,const auto& b){if(a.rayman!=b.rayman)return a.rayman>b.rayman;if(a.distance!=b.distance)return a.distance<b.distance;return a.world<b.world;});
+         const size_t limit=compatibilityActive()?24:40;if(casters.size()>limit)casters.resize(limit);
+         casterCount+=uint32_t(casters.size());
+@@ -161,12 +190,12 @@
+             for(size_t k=2;k<p.size();++k){auto next=append(p[k],receiver);faces.insert(faces.end(),{first,previous,next});previous=next;}return true;
+         };
+         for(const auto& caster:casters)for(const auto& receiver:receivers) {
+-            if(receiver.world==caster.world || faces.size()>18000)continue;
++            if((receiver.world==caster.world && !caster.level) || faces.size()>18000)continue;
+             ShadowPoint center;if(!projectShadow(caster.center,receiver.tri,center))continue;
+             if(!caster.rayman && caster.center.z-center.z<.10f)continue;
+             float minX=1e9f,minY=1e9f,maxX=-1e9f,maxY=-1e9f;for(auto p:receiver.tri){minX=std::min(minX,p.x);minY=std::min(minY,p.y);maxX=std::max(maxX,p.x);maxY=std::max(maxY,p.y);}
+             const float radius=caster.radius+.5f;if(center.x<minX-radius || center.x>maxX+radius || center.y<minY-radius || center.y>maxY+radius)continue;
+-            const float fade=shadowDistanceFade(caster.rayman,caster.distance);
++            const float fade=shadowDistanceFade(caster.rayman,caster.level?caster.distance*.6f:caster.distance);
+             std::vector<ShadowPoint> projected;projected.reserve(caster.points.size());
+             for(auto point:caster.points){ShadowPoint p;if(projectShadow(point,receiver.tri,p)){p.a=planarStrength.load()*.75f*fade;projected.push_back(p);}}
+             auto hull=shadowHull(std::move(projected));if(hull.size()<3)continue;
+@@ -190,6 +219,6 @@
+         placeTerrainLayer(pair,workload.spriteCommands,fi,insertion,originalCount);
+     }
+     renumberHDCalls(workload);
+-    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")){static auto last=began;if(began-last>std::chrono::seconds(3)){fprintf(stderr,"HD planar shadows: %u clipped triangles, %u receiver hits, %u native blobs replaced, %u cameras/%u receivers/%u casters, cpu=%.3fms\n",emitted,castersTotal,blobs,cameraCount,receiverCount,casterCount,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());last=began;}}
++    if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")){static auto last=began;if(began-last>std::chrono::seconds(3)){fprintf(stderr,"HD planar shadows: %u clipped triangles, %u receiver hits, %u native blobs replaced, %u cameras/%u receivers/%u casters/%u level clusters, cpu=%.3fms\n",emitted,castersTotal,blobs,cameraCount,receiverCount,casterCount,levelCasterCount,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());last=began;}}
+ }
+ } }
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -446,6 +446,13 @@
+                             renderParams.resolutionScale = {float(image->width) / present.screenVI.fbSize().x, float(image->height) / present.screenVI.fbSize().y};
+                             renderParams.downsamplingScale = 1;
+                             hdCPUReplacement = true;
++                            if(std::getenv("RAYMAN2_HD_DIAGNOSTICS")) {
++                                static uint64_t lastBoot=0;
++                                if(lastBoot!=present.hdCPUScreenHash) {
++                                    lastBoot=present.hdCPUScreenHash;
++                                    fprintf(stderr,"HD CPU image presented: %016llx (%ux%u HD pixels)\n",(unsigned long long)lastBoot,image->width,image->height);
++                                }
++                            }
+                         }
+                     }
+                 }
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -28,6 +28,7 @@
+ #include "rt64_application.h"
+ #include "rt64_interpreter.h"
+ #include "rt64_hd_grass.h"
++#include "common/rt64_hd_water.h"
+ #include "rt64_hd_model_research.h"
+ #include "rt64_hd_actor.h"
+ #include "rt64_hd_planar_shadow.h"
+@@ -1311,7 +1312,7 @@
+                             if (projection.type != Projection::Type::Perspective || !tile.valid || tile.tileCopyUsed) continue;
+                             const bool ci4=tile.loadTile.fmt==G_IM_FMT_CI && tile.loadTile.siz==G_IM_SIZ_4b;
+                             const bool waterI4=tile.loadTile.fmt==G_IM_FMT_I && tile.loadTile.siz==G_IM_SIZ_4b;
+-                            if((!ci4 && !waterI4) || tile.rawTMEM || !tile.sampleWidth || !tile.sampleHeight)continue;
++                            if((!ci4 && !waterI4 && !(HD::water.load() && tile.loadTile.fmt!=G_IM_FMT_YUV && tile.sampleWidth>=8 && tile.sampleHeight>=8)) || tile.rawTMEM || !tile.sampleWidth || !tile.sampleHeight)continue;
+                             const uint16_t width=tile.sampleWidth,height=tile.sampleHeight;
+                             const auto hash = TMEMHasher::hash(reinterpret_cast<const uint8_t*>(rdp->TMEM), tile.loadTile, width, height, tile.tlut, TMEMHasher::CurrentHashVersion);
+                             tile.hdTurf = HD::turfTexture(hash);
+@@ -1328,7 +1329,6 @@
+         }
+         HD::replaceRaymanModel(workload,*ext.textureCache,hdActorNativeCount,ext.userConfig->developerMode);
+         HD::generatePlanarShadows(workload,hdActorNativeCount,ext.userConfig->developerMode);
+-        HD::captureModelResearch(workload);
+ 
+         std::vector<uint32_t> hdNativeWorldSizes(workload.drawData.worldTransforms.size(),0);
+         for(uint32_t i=uint32_t(workload.drawRanges.posFloats.first/3);i<hdActorNativeCount;++i)++hdNativeWorldSizes[workload.drawData.worldIndices[i]];
+@@ -1538,6 +1538,40 @@
+                         auto normal=hlslpp::cross(positions[1]-positions[0],positions[2]-positions[0]);
+                         auto eye=-(positions[0]+positions[1]+positions[2])/3.0f;
+                         rdpParams.keyScalePad=std::clamp(std::abs(float(hlslpp::dot(normal,eye)))/std::max(1e-6f,std::sqrt(float(hlslpp::dot(normal,normal)*hlslpp::dot(eye,eye)))),0.0f,1.0f);
++                        bool keyUnused=true;
++                        for(unsigned cycle=callDesc.otherMode.cycleType()==G_CYC_2CYCLE?0:1;cycle<2;++cycle)for(unsigned input=0;input<4;++input) {
++                            const auto value=callDesc.colorCombiner.decodeColorInput(input,cycle!=0);keyUnused&=value!=interop::ColorCombiner::C_KEY_CENTER && value!=interop::ColorCombiner::C_KEY_SCALE;
++                        }
++                        if(HD::waterReactive.load() && keyUnused) {
++                            HD::Camera camera{};unsigned cameraKey=0;bool haveCamera=false;
++                            for(const auto& item:workload.physicalAddressTransformMap)if(item.second==proj.transformsIndex && HD::readCamera(item.first,camera)){haveCamera=true;cameraKey=item.first;break;}
++                            if(haveCamera) {
++                                const auto& cm=camera.view;const auto cameraView=hlslpp::float4x4(cm[0],cm[1],cm[2],cm[3],cm[4],cm[5],cm[6],cm[7],cm[8],cm[9],cm[10],cm[11],cm[12],cm[13],cm[14],cm[15]);
++                                const auto inverseView=hlslpp::inverse(cameraView);const auto& pm=workload.drawData.projTransforms[proj.transformsIndex];const float denominator=float(pm[2][2]+pm[2][3]);
++                                const float scale=std::abs(denominator)>1e-7f?std::max(1.0f,std::abs(float(pm[3][2])/denominator)):1.0f;
++                                const auto inverseScale=hlslpp::float4x4(1/scale,0,0,0,0,1/scale,0,0,0,0,1/scale,0,0,0,0,1);
++                                std::unordered_map<uint16_t,hlslpp::float4x4> transforms;
++                                HD::WaterContact best;const uint32_t stride=std::max(1U,(callDesc.triangleCount+127)/128);
++                                for(uint32_t triangle=0;triangle<callDesc.triangleCount;triangle+=stride) {
++                                    std::array<HD::WaterPosition,3> world;std::array<HD::WaterUV,3> uv;
++                                    for(int k=0;k<3;++k) {
++                                        const auto id=workload.drawData.faceIndices[meshDesc.faceIndicesStart+triangle*3+k];const auto index=workload.drawData.worldIndices[id];
++                                        auto transform=transforms.find(index);if(transform==transforms.end())transform=transforms.emplace(index,hlslpp::mul(hlslpp::mul(hlslpp::mul(workload.drawData.worldTransforms[index],workload.drawData.viewTransforms[proj.transformsIndex]),inverseScale),inverseView)).first;
++                                        const auto q=hlslpp::mul(hlslpp::float4(workload.drawData.posFloats[id*3],workload.drawData.posFloats[id*3+1],workload.drawData.posFloats[id*3+2],1),transform->second);
++                                        world[k]={float(q.x),float(q.y),float(q.z)};uv[k]={workload.drawData.tcFloats[id*2],workload.drawData.tcFloats[id*2+1]};
++                                    }
++                                    const auto contact=HD::waterContact(camera.player,world,uv);
++                                    if(contact.valid && contact.distance+contact.vertical*.15f<best.distance+best.vertical*.15f)best=contact;
++                                }
++                                if(best.valid) {
++                                    static std::unordered_map<unsigned,HD::WaterMotion> motion;
++                                    const float activity=HD::updateWaterMotion(motion[cameraKey],camera.player,HD::seconds(),workload.submissionFrame);
++                                    rdpParams.keyCenter={best.uv[0],best.uv[1],(.04f+activity*.96f)*(1-best.vertical/1.4f)};
++                                    rdpParams.keyScale={best.metric[0],best.metric[1],best.metric[2]};rdpParams.convertKPad[1]|=0x10000;
++                                    static bool noted=false;if(!noted && std::getenv("RAYMAN2_HD_DIAGNOSTICS")){fprintf(stderr,"HD water: actor-reactive mesh ripple contact active\n");noted=true;}
++                                }
++                            }
++                        }
+                     }
+                     else if(HD::textureRelief.load()>0 && proj.type==Projection::Type::Perspective && !callDesc.hdGenerated && !callDesc.hdHiddenNative && callDesc.triangleCount>0 && callDesc.tileCount>0 && callDesc.otherMode.zUpd() && !callDesc.otherMode.forceBlend()) {
+                         bool safe=true;for(uint32_t ti=0;ti<callDesc.tileCount;++ti)safe&=!workload.drawData.callTiles[callDesc.tileIndex+ti].tileCopyUsed;
+@@ -1558,6 +1592,8 @@
+                 }
+             }
+         }
++
++        HD::captureModelResearch(workload);
+ 
+         // Ensure there's as many GPU tiles as call tiles available in the vector.
+         workload.drawData.gpuTiles.resize(workload.drawData.callTiles.size());
+@@ -2408,6 +2444,7 @@
+         present.fbOperations.clear();
+         present.storage.clear();
+         present.hdCPUScreenHash = 0;
++        bool hdCPUReady=false;
+ 
+         const bool presentEarly = !ext.presentQueue->viewRDRAM && (ext.enhancementConfig->presentation.mode == EnhancementConfiguration::Presentation::Mode::PresentEarly);
+         const uint32_t screenFbAddress = newVI.fbAddress();
+@@ -2511,16 +2548,20 @@
+                 uint64_t newScreenHash = XXH3_64bits(present.storage.data(), screenFbBytes);
+                 static uint64_t previousCPUHash = 0;
+                 static uint32_t stableCPUFrames = 0;
+-                if (HD::framebuffers.load() && !screenFb && hdCPUOnlyBoot) {
+-                    const uint64_t hash = newScreenHash ^ 0x4844435055494D47ULL ^ (uint64_t(screenFbSize.x) << 32) ^ (uint64_t(screenFbSize.y) << 8) ^ screenFbSiz;
++                const uint64_t hash = newScreenHash ^ 0x4844435055494D47ULL ^ (uint64_t(screenFbSize.x) << 32) ^ (uint64_t(screenFbSize.y) << 8) ^ screenFbSiz;
++                if (HD::framebuffers.load() && ((!screenFb && hdCPUOnlyBoot) || HD::reviewedCPUBootImage(hash))) {
+                     stableCPUFrames = hash == previousCPUHash ? stableCPUFrames + 1 : 0;
+                     previousCPUHash = hash;
+-                    // Stability gates replacement as well as capture; a transient
+-                    // CPU transition must never briefly select an old AI image.
+-                    if(stableCPUFrames>=8)present.hdCPUScreenHash=hash;
+-                    if (stableCPUFrames >= 8 && !dumpingTexturesDirectory.empty()) {
+-                        captureHDFramebuffer(dumpingTexturesDirectory, hash, present.storage, screenFbSize.x, screenFbSize.y, screenFbSiz);
++                    // Reviewed immutable logos are safe immediately, including
++                    // the brief Expansion Pak screen. Other CPU images still
++                    // need stability; transient transitions cannot select them.
++                    const bool stableCPUImage=HD::reviewedCPUBootImage(hash) || stableCPUFrames>=8;
++                    if(stableCPUImage)present.hdCPUScreenHash=hash;
++                    if (stableCPUImage) {
++                        // Prebuilt boot replacements work with capture disabled.
+                         textureManager.uploadEmpty(this, ext.textureCache, workloadCounter, screenFbSize.x, screenFbSize.y, hash);
++                        hdCPUReady=ext.textureCache->tryGetHDFramebuffer(hash)!=nullptr;
++                        if(!dumpingTexturesDirectory.empty())captureHDFramebuffer(dumpingTexturesDirectory, hash, present.storage, screenFbSize.x, screenFbSize.y, screenFbSiz);
+                     }
+                 }
+                 else {previousCPUHash=0;stableCPUFrames=0;}
+@@ -2538,8 +2579,10 @@
+             }
+         }
+         
+-        // We only push a new present event to the timeline when it's necessary.
+-        if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade) {
++        static uint64_t selectedCPUReplacement=0;
++        const bool hdCPUChanged=HD::cpuScreenPresentationChanged(present.hdCPUScreenHash,HD::textures.load()&&HD::framebuffers.load(),hdCPUReady,selectedCPUReplacement);
++        // HD-only redraws do not modify the native VI/frame timing history.
++        if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade || hdCPUChanged) {
+             // Push a new renderer event to the timeline for presenting this VI.
+             present.screenVI = shownVI;
+             advancePresent(present, false);
+--- a/src/render/rt64_texture_cache.cpp
++++ b/src/render/rt64_texture_cache.cpp
+@@ -1502,7 +1502,8 @@
+         if (!lock || !textureMap.replacementMapEnabled) return nullptr;
+         const auto it = textureMap.hashMap.find(hash);
+         if (it == textureMap.hashMap.end()) return nullptr;
+-        return textureMap.textureReplacements[it->second];
++        auto* replacement=textureMap.textureReplacements[it->second];
++        return replacement && replacement->texture ? replacement : nullptr;
+     }
+ 
+     bool TextureCache::tryMergeHD(const std::filesystem::path& directory, std::unordered_map<uint64_t, ReplacementResolvedPath>& paths) {
+--- a/src/shaders/HDMaterials.hlsli
++++ b/src/shaders/HDMaterials.hlsli
+@@ -4,23 +4,46 @@
+     float a=dot(p,float2(1.7f,1.1f))*6.2831853f+time*.48f;
+     float b=dot(p,float2(-1.1f,2.3f))*6.2831853f-time*.31f;
+     float c=dot(p,float2(3.8f,-2.4f))*6.2831853f+time*.67f;
++    float d=dot(p,float2(9.2f,6.1f))*6.2831853f-time*.83f;
++    // Analytic normals keep the ripples anchored and avoid extra texture taps.
++    float detailFade=1-smoothstep(.08f,.55f,max(length(ddx(p)),length(ddy(p))));
+     float height=sin(a)*.48f+sin(b)*.33f+sin(c)*.12f;
+     float2 slope=cos(a)*float2(1.7f,1.1f)*.14f+cos(b)*float2(-1.1f,2.3f)*.09f+cos(c)*float2(3.8f,-2.4f)*.025f;
++    slope+=cos(d)*float2(9.2f,6.1f)*.006f*detailFade;
+     return float3(height,slope);
++}
++float3 HDWaterReaction(float2 uv,float3 center,float3 metric,float time) {
++    float2 delta=uv-center.xy;
++    float2 gradient=float2(metric.x*delta.x+metric.y*delta.y,metric.y*delta.x+metric.z*delta.y);
++    float radius=sqrt(max(dot(delta,gradient),.00001f));
++    float envelope=exp(-radius*2.2f)*(1-smoothstep(.85f,1.3f,radius))*saturate(center.z);
++    float phase=radius*24-time*6;
++    float wave=sin(phase)*envelope;
++    return float3(wave*.2f,gradient/max(radius,.04f)*cos(phase)*envelope*.45f);
+ }
+ float3 HDWaterColor(float3 original,float3 waves,float facing,float strength) {
+     float3 n=normalize(float3(-waves.yz,1));
+     float view=saturate(facing+dot(waves.yz,float2(.12f,-.08f)));
+-    float fresnel=.025f+.975f*pow(1-view,5);
+-    float canopy=smoothstep(-.2f,.6f,waves.x*.25f+view);
+-    float3 environment=lerp(float3(.11f,.23f,.16f),float3(.30f,.48f,.60f),canopy);
+-    // Reflection is a cheap environment approximation, not an object reflection.
+-    float reflection=strength*(.12f+fresnel*.70f);
+-    float3 body=lerp(original,original*float3(.83f,.98f,1.04f),strength*.35f);
+-    body*=1+strength*.035f*waves.x;
+-    float highlight=pow(saturate(dot(n,normalize(float3(-.24f,.32f,1)))),72);
+-    float crest=smoothstep(.72f,.96f,waves.x)*saturate(length(waves.yz)-.14f);
+-    return lerp(body,environment,reflection)+strength*(highlight*.16f+crest*.07f)*float3(.87f,.95f,1);
++    float fresnel=.020f+.980f*pow(1-view,5);
++    float horizon=smoothstep(.1f,.85f,view+waves.x*.10f);
++    // Raster environment approximation; no off-screen actor reflection.
++    float3 environment=lerp(float3(.08f,.20f,.15f),float3(.34f,.53f,.65f),horizon);
++    float reflection=saturate(strength*(.18f+fresnel*.76f));
++    float3 body=original*lerp(float3(1,1,1),float3(.70f,.90f,.96f),strength*.45f);
++    float transmission=saturate(.65f+.35f*view);
++    body=lerp(body*float3(.82f,.94f,1.02f),body,transmission);
++    body*=1+strength*.045f*waves.x;
++    float3 halfVector=normalize(float3(-.22f,.31f,1));
++    float ndh=saturate(dot(n,halfVector));
++    // Derivative-filtered GGX lobe avoids one-pixel sparkles during camera pans.
++    float roughness=clamp(.12f+max(length(ddx(n)),length(ddy(n)))*.65f,.12f,.48f);
++    float a2=roughness*roughness; a2*=a2;
++    float denominator=ndh*ndh*(a2-1)+1;
++    float distribution=a2/max(3.14159265f*denominator*denominator,.0001f);
++    float specular=min(distribution*.012f,.28f)*(0.25f+.75f*view);
++    float crest=smoothstep(.70f,.98f,waves.x)*smoothstep(.28f,.75f,length(waves.yz));
++    float3 result=lerp(body,environment,reflection)+strength*specular*float3(.91f,.97f,1);
++    return lerp(result,float3(.74f,.86f,.85f),crest*strength*.10f);
+ }
+ float HDReliefFactor(float2 gradient,float2 dxUV,float2 dyUV,float strength) {
+     float determinant=dxUV.x*dyUV.y-dxUV.y*dyUV.x;
+--- a/src/shaders/RasterPS.hlsl
++++ b/src/shaders/RasterPS.hlsl
+@@ -193,6 +193,7 @@
+     float3 hdWaves=0;
+     if(hdMaterial==0x57415452 && hdStrength>0) {
+         hdWaves=HDWaterWaves(vertexUV,instanceRDPParams[instanceIndex].keyCenterPad);
++        if((instanceRDPParams[instanceIndex].convertKPad[1]&0x10000)!=0)hdWaves+=HDWaterReaction(vertexUV,instanceRDPParams[instanceIndex].keyCenter,instanceRDPParams[instanceIndex].keyScale,instanceRDPParams[instanceIndex].keyCenterPad);
+         // Anchored in the original mesh's UV chart; no screen-space scrolling.
+         vertexUV+=hdWaves.yz*(hdStrength*1.4f);
+     }
+--- a/src/shaders/VideoInterfacePS.hlsl
++++ b/src/shaders/VideoInterfacePS.hlsl
+@@ -172,12 +172,16 @@
+         [loop]
+ #endif
+  for (int i=1; i<=shadowSamples; ++i) {
+-                        float2 offset = screenLight * texel * (float(i)*20.0f/float(shadowSamples));
++                        float span=quality==0?20.0f:(quality==1?48.0f:80.0f);
++                        span*=clamp(gConstants.videoResolution.y/720.0f,.75f,2.0f);
++                        float2 offset = screenLight * texel * (float(i)*span/float(shadowSamples));
+                         float3 q = ViewPosition(uv + offset);
+                         if(!all(isfinite(q)))continue;
+                         float gap = dot(q-p, toEye);
+-                        float weight = saturate(1.0f-length(q-p)/1.25f);
+-                        occlusion += smoothstep(0.025f,0.10f,gap) * weight;
++                        float range=quality==0?1.25f:4.0f;
++                        float weight = saturate(1.0f-length(q-p)/range);
++                        float elevation=dot(q-p,n);
++                        occlusion += smoothstep(0.025f,0.10f,gap) * smoothstep(.015f,.08f,elevation) * weight;
+                     }
+                     color.rgb *= 1.0f - gConstants.shadowStrength * saturate(occlusion/float(shadowSamples)) * 0.45f;
+                 }

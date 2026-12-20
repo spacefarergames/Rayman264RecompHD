@@ -265,7 +265,10 @@ class Worker:
                 key=entry.get("hashes",{}).get("rt64","")
                 relative=entry.get("path","");path=Path(relative)
                 if re.fullmatch(r"[0-9a-f]{16}",key) and not path.is_absolute() and ".." not in path.parts and (self.pack/path).is_file():
-                    self.state.setdefault(key,{"path":relative,"prebuilt":True,"alphaPolicy":2})
+                    if self.state.get(key,{}).get("path") != relative:
+                        # An upgraded pack is authoritative; stale worker state
+                        # must not overwrite its larger images with old output.
+                        self.state[key]={"path":relative,"prebuilt":True,"alphaPolicy":2}
         except (OSError,ValueError,TypeError):
             pass
 

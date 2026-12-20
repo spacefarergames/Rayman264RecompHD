@@ -6,6 +6,23 @@
 struct Pair {std::vector<int> projections;unsigned projectionCount;};
 struct Sprite {unsigned fbPairIndex,projIndex;};
 int main() {
+    assert(RT64::HD::reviewedCPUBootImage(0x372e9c0748bcf20eULL));
+    assert(RT64::HD::reviewedCPUBootImage(0x671924e15562b8c6ULL));
+    assert(RT64::HD::reviewedCPUBootImage(0x8f2b5a5f57c09a81ULL));
+    assert(RT64::HD::reviewedCPUBootImage(0xe91f404c8a5388a0ULL));
+    assert(!RT64::HD::reviewedCPUBootImage(0));
+    assert(!RT64::HD::reviewedCPUBootImage(0x114d8c81d89dbfb3ULL));
+
+    uint64_t selectedBoot=0;
+    assert(!RT64::HD::cpuScreenPresentationChanged(123,true,false,selectedBoot));
+    assert(RT64::HD::cpuScreenPresentationChanged(123,true,true,selectedBoot));
+    assert(!RT64::HD::cpuScreenPresentationChanged(123,true,true,selectedBoot));
+    assert(!RT64::HD::cpuScreenPresentationChanged(123,true,false,selectedBoot));
+    assert(RT64::HD::cpuScreenPresentationChanged(0,true,false,selectedBoot));
+    assert(!RT64::HD::cpuScreenPresentationChanged(456,true,false,selectedBoot));
+    assert(RT64::HD::cpuScreenPresentationChanged(456,true,true,selectedBoot));
+    assert(RT64::HD::cpuScreenPresentationChanged(456,false,true,selectedBoot));
+
     // The later perspective UI must not push grass after an intervening 2D HUD.
     Pair p{{10,20,30,99},4};std::vector<Sprite> sprites{{0,1},{0,2},{1,1}};
     RT64::HD::placeTerrainLayer(p,sprites,0,1,3);

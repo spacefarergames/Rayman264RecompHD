@@ -39,4 +39,4 @@ The source GLBs and versioned binding metadata are included. To rebuild an actor
 python tools/prepare_hd_actor.py --glb assets/models/globox-source.glb --binding assets/models/globox-native-bindings.json --output assets/models/globox
 ```
 
-Bindings record source SHA-256, stable native UV probes, native reference matrices and local quantization. They do not contain a ROM or executable game logic. The adapter retains original parts until the corresponding HD images are ready, and each actor has a Graphics toggle.
+Bindings record source SHA-256, stable native UV probes, native reference matrices and local quantization. They do not contain a ROM or executable game logic. The adapter retains original parts until the corresponding HD images are ready, and supported actors have Graphics toggles. The experimental HD Henchman guards are temporarily disabled in 1.0.4.

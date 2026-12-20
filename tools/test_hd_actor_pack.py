@@ -47,4 +47,19 @@ class ActorPackTests(unittest.TestCase):
    for p in model['profiles']:
     for s in p['sections']:
      for v in s['vertices'][::41]:self.assertAlmostEqual(sum(w*13.75 for w in v['weights']),13.75,places=5)
+ def test_globox_facial_deformation_retains_eyes_and_torso_anchor(self):
+  model=json.loads((ROOT/'assets/models/globox/model.r2hd.json').read_text());body=next(p for p in model['profiles'] if p['name']=='body');vertices=[v for section in body['sections'] for v in section['vertices']]
+  self.assertEqual(set(body['nativeRetainedDrawVertices']),{14,24});self.assertTrue(all(body['uvMask'][:79]));self.assertFalse(any(body['uvMask'][79:]));self.assertEqual(body['commonAnchorMaxZ'],0)
+  self.assertTrue(any(v.get('deformationWeight',0)>.9 for v in vertices));self.assertTrue(any(v.get('deformationWeight',0)==0 for v in vertices));self.assertFalse(any(section.get('nativeMaterial') for section in body['sections']))
+ def test_guard_trousers_and_boots_are_upright_in_reference_pose(self):
+  import numpy as np
+  binding=json.loads((ROOT/'assets/models/henchman-native-bindings.json').read_text());parts={p['name']:p for p in binding['parts']};up=np.array(binding['nativeUp'])
+  for name in ['hips','leg_left','leg_right','foot_left','foot_right']:
+   part=parts[name];m=np.array(part['nativeMatrix']).reshape(4,4);axis=part['axes'][:3].index(1);direction=m[axis,:3]*part['axes'][axis+3];direction/=np.linalg.norm(direction);self.assertGreater(float(up@direction),.8,name)
+  self.assertEqual(len(parts['hips']['reference']),18)
+  self.assertEqual(len(parts['leg_left']['reference']),15)
+  self.assertEqual(len(parts['foot_left']['reference']),38)
+  self.assertEqual(len(parts['arm_left']['reference']),26)
+  self.assertEqual(len(parts['hand_left']['reference']),24)
+  model=json.loads((ROOT/'assets/models/henchman/model.r2hd.json').read_text());hips=next(p for p in model['profiles'] if p['name']=='hips');self.assertGreater(sum(len(s['indices'])//3 for s in hips['sections'] if s['sourceMesh']==7),500)
 if __name__=='__main__':unittest.main()

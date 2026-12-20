@@ -1,0 +1,19 @@
+# 1.0.4 validation
+
+Native Windows Direct3D 12 testing used AMD Radeon (TM) Graphics, driver 31.0.21927.4000. The scripted ship conversation was inspected through Globox's later speaking frames and Rayman's close-ups. The final face captures show the chin texture projection removed and original guard models in use. Woods of Light and Fairy Glade were also exercised with water, lighting, AO, vegetation and projected shadows enabled. No complete playthrough or coverage of every expression is claimed.
+
+- Seven C++ checks passed: camera publication, scene reconstruction, composition/CPU replacement state, vegetation/compatibility, actor materials, planar shadows and reactive water mapping. Water checks include translated/reversed triangles, physical UV metrics, proximity rejection and movement damping.
+- 32 texture-worker tests, 12 Rayman preparation tests, eight additional actor tests and two offline upscale/install tests passed. The upgrade regression verifies that stale worker state cannot overwrite a newly imported higher-resolution pack.
+- All eight post-processing shader permutations compiled: DirectX/Vulkan, regular/compatibility and pixel AA on/off. The native build also compiles the raster material variants.
+- Runtime patch reapplication preserved 59 files byte-for-byte. The four additional model assets reproduce byte-for-byte from source GLBs and versioned bindings. RecompLauncher schema validation passed.
+- All 1,169 frozen active replacements independently passed exact 2x dimension and restored-alpha comparisons. The earlier complete 2,403-image preparation remains backed up; the release includes only active entries. Upscayl Lite was used, including three recent captures that were doubled before freezing.
+- Runtime diagnostics confirmed HD Ubisoft (2560x1920) and Rayman title/START (2400x1792) presentation with capture disabled. Reviewed boot images, including Expansion Pak, bypass the generic eight-frame stability delay. The Expansion Pak allowlist/state logic is covered by regression checks; that very brief screen was not separately observed in the final scripted capture.
+- Native diagnostics confirmed the reviewed raster water path and projected level clusters. Reactive contact math passed regression tests; this bounded walkthrough did not log a player-to-water contact activation. Reflections are an environment approximation, not mirrors of off-screen actors.
+- A 100-second WASAPI run across Woods of Light and Fairy Glade exited normally with 0 logged audio-underrun recoveries. Sampled scene GPU time was 0.739-8.527 ms. Frame dumping, model research and AI inference were disabled for this timing sample. These counters do not establish zero audible glitches or performance on other PCs.
+
+HD guards are forcibly disabled in 1.0.4, including existing profiles. Rayman's outer face retains its skin atlas; the cavity/teeth/tongue retain their own atlas. The expression adapter remains an approximation of the native animation, rather than an authored replacement for every facial pose.
+
+Screen-space shading sees visible depth only. Planar shadows use nearby visible geometry with fixed budgets. Water is not a fluid simulation. Native runs on additional GPUs, Vulkan rendering, Linux/Proton/macOS and the live RecompLauncher UI were not performed.
+
+
+The public executable was separately linked without the embedded-ROM resource (resource check: absent; private build: present). Managed import passed for .z64, .v64, .n64 and a ZIP in a Unicode path, preserving existing settings and normalizing the owned ROM correctly. Public packaging rejects ROM/debug/log files and verifies the Lite-only model directory. The private installation retained its save file byte-for-byte and backed up the prior executable, assets, settings and changed pack files.

@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def package(runtime, executable, pack, output):
+def package(runtime, executable, pack, output, version="1.0.4"):
     if output.exists():
         raise ValueError("Use a new output folder")
     for name in ['msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
@@ -42,7 +42,7 @@ def package(runtime, executable, pack, output):
         if path.is_absolute() or ".." in path.parts or not (pack/path).is_file():
             raise ValueError("Invalid or missing bundled texture")
     output.mkdir(parents=True)
-    destination = output / "Rayman264RecompHD-1.0.3"
+    destination = output / f"Rayman264RecompHD-{version}"
     shutil.copytree(runtime, destination)
     for name in ["saves", "recompdata", "mods", "hd"]:
         if (destination/name).exists():
@@ -51,11 +51,17 @@ def package(runtime, executable, pack, output):
     shutil.copytree(ROOT/"assets", destination/"assets", dirs_exist_ok=True)
     shutil.copytree(ROOT/"docs", destination/"docs", dirs_exist_ok=True)
     shutil.copytree(ROOT/"runtime-patches", destination/"runtime-patches", dirs_exist_ok=True)
-    shutil.copytree(pack, destination/"hd/pack")
+    bundled=destination/'hd/pack';bundled.mkdir(parents=True)
+    shutil.copy2(pack/'rt64.json',bundled/'rt64.json')
+    for entry in manifest['textures']:
+        relative=Path(entry['path']);(bundled/relative).parent.mkdir(parents=True,exist_ok=True);shutil.copy2(pack/relative,bundled/relative)
+    with zipfile.ZipFile(destination/'hd/Rayman2-HD.rtz','w',zipfile.ZIP_STORED) as archive:
+        archive.write(bundled/'rt64.json','rt64.json')
+        for entry in manifest['textures']:archive.write(bundled/entry['path'],entry['path'])
     # Never ship mutable worker state; initialization seeds it from the pack and
     # preserves any newer captures already present on an existing installation.
     for source, target in [("README.md", "README.md"), ("recomplauncher.json", "recomplauncher.json"),
-                           ("docs/hd-textures.md", "HD-README.md"), ("docs/release-1.0.3.md", "RELEASE-NOTES.md"),
+                           ("docs/hd-textures.md", "HD-README.md"), (f"docs/release-{version}.md", "RELEASE-NOTES.md"),
                            ("tools/hd_textures.py", "tools/hd_textures.py")]:
         shutil.copy2(ROOT/source, destination/target)
     defaults = destination/"defaults"
@@ -68,14 +74,15 @@ def package(runtime, executable, pack, output):
     (defaults/"sound.json").write_text(json.dumps(sound, indent=2)+"\n")
     graphics = json.loads((defaults/"graphics.json").read_text())
     graphics.update(rr_option="Manual", rr_manual_value=60, hd_rayman_model=True, hd_compatibility="Auto", hd_upscale_budget="Background",
-                    hd_planar_shadows=True, hd_planar_world=True, hd_planar_strength=35, hd_planar_softness=60)
+                    hd_planar_shadows=True, hd_planar_world=True, hd_planar_strength=35, hd_planar_softness=60,
+                    hd_globox_model=True,hd_henchman_model=False,hd_razorbeard_model=True,hd_ly_model=True,hd_water=True,hd_water_reactive=True,hd_water_strength=35,hd_water_motion=35,hd_texture_relief=25,hd_framebuffers=True)
     (defaults/"graphics.json").write_text(json.dumps(graphics, indent=2)+"\n")
     (destination/"Launch HD.cmd").write_text('@echo off\ncd /d "%~dp0"\n"%~dp0Rayman2Recompiled.exe" %*\n')
     (destination/"START HERE.txt").write_text(
-        "Rayman 2 HD Recomp 1.0.3 - Spacefarer Retro Remasters\n\n"
+        f"Rayman 2 HD Recomp {version} - Spacefarer Retro Remasters\n\n"
         "Extract the entire ZIP into a writable folder and run Rayman2Recompiled.exe.\n"
         "Import your own Rayman 2 USA revision 1.0 ROM (.z64, .n64, .v64 or ZIP).\n"
-        "No ROM is included. 1,163 HD replacements and Upscayl Lite 4x are bundled.\n"
+        f"No ROM is included. {len(manifest['textures']):,} HD replacements and Upscayl Lite are bundled.\n"
         "HD Rayman is on by default. Graphics includes a toggle and soft planar shadows.\n"
         "Background upscaling shows originals until new replacements finish.\n"
         "Auto GPU Compatibility and Balanced effects are the defaults; new AI jobs need Vulkan.\n\n"
@@ -86,7 +93,7 @@ def package(runtime, executable, pack, output):
     text = notice.read_text().replace(
         "No ROM, save file, game-derived replacement cache, account credentials or user logs\nare included in this public distribution.",
         "The supplied game-derived HD texture pack is bundled. No ROM, save file,\naccount credentials or user logs are included in this public distribution.\n\n"
-        "HD Rayman model: SAB64, CC BY 4.0. See assets/models/ATTRIBUTION.md.\nSource mesh, prepared textures and deformation bindings are included.")
+        "HD character models: SAB64, CC BY 4.0. See assets/models/ATTRIBUTION.md.\nSource mesh, prepared textures and deformation bindings are included.")
     notice.write_text(text)
     models = {p.name for p in (destination/"upscayl/models").iterdir() if p.is_file()}
     if models != {"upscayl-lite-4x.bin", "upscayl-lite-4x.param"}:
@@ -100,7 +107,7 @@ def package(runtime, executable, pack, output):
         if path.name != 'component-sha256.json':
             checksums[path.relative_to(destination).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     (destination/"component-sha256.json").write_text(json.dumps(checksums, indent=2)+"\n")
-    archive = output/"Rayman264RecompHD-1.0.3-Windows-x64.zip"
+    archive = output/f"Rayman264RecompHD-{version}-Windows-x64.zip"
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as zip_file:
         for path in sorted(destination.rglob('*')):
             if path.is_file():
@@ -113,5 +120,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['runtime', 'executable', 'pack', 'output']:
         parser.add_argument('--'+name, type=Path, required=True)
+    parser.add_argument("--version",default="1.0.4")
     args = parser.parse_args()
-    package(args.runtime, args.executable, args.pack, args.output)
+    package(args.runtime, args.executable, args.pack, args.output,args.version)

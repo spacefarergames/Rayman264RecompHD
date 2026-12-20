@@ -783,30 +783,6 @@
       "help": "Use the attributed character replacement with native body-part animation; unrecognized parts retain original rendering."
     },
     {
-      "id": "hd_henchman_model",
-      "label": "HD Henchmen",
-      "group": "HD Graphics",
-      "in": "graphics",
-      "choices": [
-        {
-          "label": "On",
-          "set": {
-            "hd_henchman_model": "true"
-          }
-        },
-        {
-          "label": "Off",
-          "set": {
-            "hd_henchman_model": "false"
-          }
-        }
-      ],
-      "defaults": {
-        "hd_henchman_model": "true"
-      },
-      "help": "Use the attributed character replacement with native body-part animation; unrecognized parts retain original rendering."
-    },
-    {
       "id": "hd_razorbeard_model",
       "label": "HD Razorbeard Hat",
       "group": "HD Graphics",
@@ -884,6 +860,29 @@
       },
       "defaults": {
         "hd_water_motion": "35"
+      }
+    },
+    {
+      "id": "hd_water_reactive",
+      "label": "Reactive Water Ripples",
+      "group": "HD Graphics",
+      "in": "graphics",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "hd_water_reactive": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hd_water_reactive": "false"
+          }
+        }
+      ],
+      "defaults": {
+        "hd_water_reactive": "true"
       }
     }
   ],

@@ -180,3 +180,16 @@ finding that explains the game's code goes here or beside that code.
 NPC part matrices can interleave across actors and material-cache draws; a fixed physical matrix address offset does not identify an actor reliably. The HD adapter matches stable UV/shape probes, then associates parts with a nearby matched body in the same projection. Replacements retain their native draw order, with sprite ranges adjusted for multiple inserted materials. Globox and Razorbeard retain native facial layers where a full expression adapter is unavailable; the game remains the source of simulation and animation timing.
 
 The native Ly head/tail centers reach 4.1–5.3 torso radii from the torso center; guard parts reach 4.8. A fixed 3.5-radius association clips valid parts as poses change. The exporter records a per-character envelope from native reference matrices with an animation margin. Shared material calls preserve unmatched native triangles in a separate retained draw instead of intermittently rejecting matched parts. A hat-only Razorbeard adapter anchors on the hat signature, independent of torso visibility.
+
+
+### 1.0.4 facial and material rendering
+
+Globox's later conversation frames deform the native head and jaw; an idle-only sample misses this. Facial joint weights transfer those deltas to the HD face. A torso-only common anchor prevents the jaw from dragging the torso, and eye/pupil UVs are excluded from the body signature so blinks do not remove the replacement. Native eye layers are retained. Ship guards remain native in this release: the experimental replacement is forcibly disabled when applying settings, including older profiles.
+
+Rayman's outer skin stays on the source atlas. Applying the native talking texture to all jaw-weighted triangles produced a dark chin patch. The separate interior atlas and mouth driver remain, and the outer jaw follows weighted native mouth motion without retexturing the chin.
+
+Static CPU images have an independent replacement-ready presentation check. Only reviewed Expansion Pak, Ubisoft and Rayman title hashes can return after gameplay. Replacement availability can request a present without inserting synthetic native VI history; transient gameplay and transition framebuffers stay live.
+
+Reviewed perspective water receives analytic layered normals, filtered highlights and an environment approximation in the raster material shader. A bounded triangle search maps the published player position into surface UVs. The UV-to-world metric keeps reactive ring size consistent; smoothed motion and teleport rejection prevent sudden spikes. Key-center/scale storage is borrowed only when unused by the native combiner. Native alpha, coverage and depth are preserved.
+
+Soft planar shadows also gather bounded vertical clusters in large native level meshes. Nearby receivers are selected by distance, and caster/index budgets limit CPU and GPU work. These shadows use visible geometry and a fixed light direction, not ray tracing or complete global shadow maps.

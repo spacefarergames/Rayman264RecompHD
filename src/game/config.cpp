@@ -21,7 +21,7 @@ static void apply_hd_options() {
     RT64::HD::planarStrength = float(std::get<double>(config.get_option_value("hd_planar_strength"))) / 100.0f;
     RT64::HD::planarSoftness = float(std::get<double>(config.get_option_value("hd_planar_softness"))) / 100.0f;
     RT64::HD::globoxModel = std::get<bool>(config.get_option_value("hd_globox_model"));
-    RT64::HD::henchmanModel = std::get<bool>(config.get_option_value("hd_henchman_model"));
+    RT64::HD::henchmanModel = false; // Temporarily disabled in 1.0.4, including existing profiles.
     RT64::HD::razorbeardModel = std::get<bool>(config.get_option_value("hd_razorbeard_model"));
     RT64::HD::lyModel = std::get<bool>(config.get_option_value("hd_ly_model"));
     RT64::HD::raymanModel = std::get<bool>(config.get_option_value("hd_rayman_model"));
@@ -36,6 +36,7 @@ static void apply_hd_options() {
     RT64::HD::leaves = std::get<bool>(config.get_option_value("hd_leaves"));
     RT64::HD::leafDensity = float(std::get<double>(config.get_option_value("hd_leaf_density"))) / 100.0f;
     RT64::HD::water = std::get<bool>(config.get_option_value("hd_water"));
+    RT64::HD::waterReactive = std::get<bool>(config.get_option_value("hd_water_reactive"));
     RT64::HD::textureRelief = float(std::get<double>(config.get_option_value("hd_texture_relief"))) / 100.0f;
     RT64::HD::waterMotion = float(std::get<double>(config.get_option_value("hd_water_motion"))) / 100.0f;
     RT64::HD::waterStrength = float(std::get<double>(config.get_option_value("hd_water_strength"))) / 100.0f;
@@ -69,13 +70,13 @@ void r2::init_config() {
     recompui::config::create_controls_tab();
     auto& graphics = recompui::config::create_graphics_tab();
     graphics.add_bool_option("hd_globox_model", "HD Globox", "Use the attributed HD replacement with native body-part animation. Unrecognized variants retain the original rendering.", true);
-    graphics.add_bool_option("hd_henchman_model", "HD Henchmen", "Use the attributed HD replacement with native body-part animation. Unrecognized variants retain the original rendering.", true);
+    graphics.add_bool_option("hd_henchman_model", "HD Henchmen (Unavailable)", "Temporarily disabled while the guard replacement is corrected. Guards use their original models.", false);
     graphics.add_bool_option("hd_razorbeard_model", "HD Razorbeard Hat", "Replace only Razorbeard's hat. His original body, face and animation remain unchanged.", true);
     graphics.add_bool_option("hd_ly_model", "HD Ly the Fairy", "Use the attributed HD replacement with native body-part animation. Unrecognized variants retain the original rendering.", true);
     graphics.add_bool_option("hd_rayman_model", "HD Rayman Model", "Use the promo-art Rayman model, following the original game's body-part transforms and vertex deformations. Unrecognized parts keep their original rendering. This changes appearance only; movement, attacks and collision remain the game's own.", true);
     graphics.add_option_change_callback("hd_rayman_model", [](auto,auto,recomp::config::OptionChangeContext context) { if(context==recomp::config::OptionChangeContext::Permanent)apply_hd_options(); });
     graphics.add_bool_option("hd_planar_shadows", "Soft Planar Shadows", "Project animated character silhouettes onto visible ground triangles, with feathered edges and no ray tracing. Recognized native blob shadows are hidden only after a replacement is ready.", true);
-    graphics.add_bool_option("hd_planar_world", "Object and Geometry Shadows", "Also project nearby compact opaque objects and level meshes onto ground. Distance and mesh budgets limit cost; large combined level meshes retain contact shadows.", true);
+    graphics.add_bool_option("hd_planar_world", "Object and Geometry Shadows", "Soft shadows from actors, objects and nearby level surfaces without ray tracing. Quality settings limit the cost.", true);
     graphics.add_percent_number_option("hd_planar_strength", "Planar Shadow Strength", "Darkness of projected ground shadows. Zero disables the pass.", 35.0);
     graphics.add_percent_number_option("hd_planar_softness", "Planar Shadow Softness", "Feather width increases with height above the receiving surface.", 60.0);
     const std::vector<recomp::config::ConfigOptionEnumOption> compatibility = {{0,"Auto","Auto"},{1,"Compatibility","Compatibility"},{2,"Full","Full"}};
@@ -90,6 +91,7 @@ void r2::init_config() {
     graphics.add_percent_number_option("hd_leaf_density", "Leaf Density", "Amount of bounded procedural leaf detail on leafy side surfaces.", 35.0);
     graphics.add_percent_number_option("hd_texture_relief", "Level Texture Depth", "Subtle texture-derived surface shading on opaque level meshes. This adds perceived detail without tessellation or ray tracing. Zero restores original materials.", 25.0);
     graphics.add_percent_number_option("hd_water_motion", "Water Motion", "Speed of layered surface ripples. Zero freezes the added ripple motion without changing the game simulation.", 35.0);
+    graphics.add_bool_option("hd_water_reactive", "Reactive Water Ripples", "Ripples respond to Rayman at water surfaces. Disable to keep ambient waves only. Works without ray tracing.", true);
     graphics.add_bool_option("hd_water", "Enhanced Water", "Animated ripples, view-angle sky/canopy reflections and soft highlights on reviewed water textures. Lightweight environment approximation; no off-screen object tracing.", true);
     graphics.add_percent_number_option("hd_water_strength", "Water Reflections", "Strength of the water's environment reflection and highlights; the original transparency is preserved.", 35.0);
     graphics.add_bool_option("hd_framebuffers", "HD Framebuffer Images", "Use exact-image HD replacements for stable CPU-drawn 2D screens. Live game, reflection and transition framebuffers remain current at render resolution.", true);
@@ -104,7 +106,7 @@ void r2::init_config() {
         {0, "AfterPlay", "After play"}, {1, "Background", "Background"}, {2, "Fast", "Fast"}
     };
     graphics.add_enum_option("hd_upscale_budget", "Upscayl GPU Budget", "Background uses small throttled batches so completed textures become visible during play. Fast finishes the queue sooner but competes more with rendering. After play saves GPU work until the game closes. Upscayl Lite is used in every mode.", budgets, uint32_t(1));
-    for (const auto* id : {"hd_globox_model", "hd_henchman_model", "hd_razorbeard_model", "hd_ly_model", "hd_texture_relief", "hd_water_motion", "hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_strength", "hd_framebuffers"}) {
+    for (const auto* id : {"hd_globox_model", "hd_henchman_model", "hd_razorbeard_model", "hd_ly_model", "hd_texture_relief", "hd_water_motion", "hd_planar_shadows", "hd_planar_world", "hd_planar_strength", "hd_planar_softness", "hd_compatibility", "hd_lighting", "hd_bloom", "hd_shadows", "hd_textures", "hd_capture", "hd_capture_2d", "hd_grass", "hd_grass_density", "hd_particles", "hd_particle_density", "hd_ao", "hd_effect_quality", "hd_leaves", "hd_leaf_density", "hd_water", "hd_water_reactive", "hd_water_strength", "hd_framebuffers"}) {
         graphics.add_option_change_callback(id, [](auto, auto, recomp::config::OptionChangeContext context) {
             if (context == recomp::config::OptionChangeContext::Permanent) apply_hd_options();
         });

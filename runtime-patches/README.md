@@ -61,3 +61,5 @@ file per submodule, `<submodule>-<n>-<what>.patch`, numbered after that submodul
 - `rt64-10-hd-character-actors.patch`: independently toggleable NPC adapters, material namespaces, per-actor framebuffer generation masks, native-part matching and ordered replacement draws. Shared head/beard fitting lives in the preparation tool.
 
 The patch applier uses natural numeric ordering so patch 10 follows patch 9. Closed eyelid variants in the source models are omitted from neutral NPC rendering; original rendering remains the fallback for unknown parts.
+
+`rt64-11-release-104-faces-water.patch` adds facial deformation and material support on HD surfaces, boot-image redraws, reactive raster water and bounded level shadow coverage. Apply in numeric order after patch 10.

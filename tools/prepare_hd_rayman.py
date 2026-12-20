@@ -184,10 +184,18 @@ def convert_model(glb, bindings, destination):
                 tex = pbr.get('baseColorTexture',{}).get('index')
                 image = doc['textures'][tex]['source'] if tex is not None else -1
                 s = dict(sourceMesh=index,texture=image,color=pbr.get('baseColorFactor',[1,1,1,1]),vertices=[],indices=indices)
-                for p,n,t in zip(pos,normal,uv):
+                node=next(n for n in doc['nodes'] if n.get('mesh')==index)
+                skin=doc['skins'][node['skin']]
+                bone_ids=accessor(doc,binary,prim['attributes']['JOINTS_0'])
+                bone_weights=accessor(doc,binary,prim['attributes']['WEIGHTS_0'])
+                mouth_bones={i for i,n in enumerate(doc['nodes']) if 'lip' in n.get('name','').lower() or 'jaw' in n.get('name','').lower()}
+                for vi,(p,n,t) in enumerate(zip(pos,normal,uv)):
                     point = native_axes(p,profile['name'])
                     points.append(point)
-                    s['vertices'].append(dict(position=point,normal=native_axes(n,profile['name']),uv=list(t)))
+                    vertex=dict(position=point,normal=native_axes(n,profile['name']),uv=list(t))
+                    if index==1:
+                        vertex['mouthWeight']=min(1.0,sum(float(w) for j,w in zip(bone_ids[vi],bone_weights[vi]) if skin['joints'][int(j)] in mouth_bones))
+                    s['vertices'].append(vertex)
                 sections.append(s)
         native_min = [min(v[k] for v in ref) for k in range(3)]
         native_max = [max(v[k] for v in ref) for k in range(3)]
@@ -218,7 +226,24 @@ def convert_model(glb, bindings, destination):
                 v['position'] = [round(x,6) for x in point]
                 v['joints'] = [i for d,i in nearest]
                 v['weights'] = [round(w/total,8) for w in inv]
-        if profile['name']=='head':bind_native_faces(sections,ref)
+        if profile['name']=='head':
+            bind_native_faces(sections,ref)
+            mouth=next(section for section in sections if section['sourceMesh']==3)
+            refs=mouth['nativeReference'];center=[sum(v[k] for v in refs)/len(refs) for k in range(3)]
+            low=[min(v['position'][k] for v in mouth['vertices']) for k in range(3)]
+            high=[max(v['position'][k] for v in mouth['vertices']) for k in range(3)]
+            perimeter=sorted(range(6),key=lambda i:math.atan2(refs[i][2]-center[2],refs[i][0]-center[0]))
+            triangles=[(perimeter[0],perimeter[i],perimeter[i+1]) for i in range(1,5)]
+            for section in sections:
+                if section['sourceMesh']!=1:continue
+                for vertex in section['vertices']:
+                    if vertex['mouthWeight']<=.0001:continue
+                    query=[center[k]+(vertex['position'][k]-(low[k]+high[k])*.5)/mouth['nativeDeformationScale'][k] for k in (0,2)]
+                    joints,weights=closest_face_weights(query,refs,triangles)
+                    vertex['mouthJoints']=joints;vertex['mouthWeights']=[round(w,8) for w in weights]
+            # Keep the outer face on its source skin atlas. Projecting the native
+            # mouth texture over jaw-weighted skin paints a dark chin patch.
+            # The separate cavity retains its interior atlas and mouth driver.
         result['profiles'].append(dict(name=profile['name'],reference=ref,uvMask=mask,sections=sections))
     (destination/'rayman.r2hd.json').write_text(json.dumps(result,separators=(',',':')),encoding='utf-8')
     return result

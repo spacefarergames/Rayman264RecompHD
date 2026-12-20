@@ -1,20 +1,20 @@
 <p align="center"><img src="assets/rayman2-logo.png" width="420" alt="Rayman 2"></p>
-<h1 align="center">HD RECOMP Ã‚· 1.0</h1>
+<h1 align="center">HD RECOMP · 1.0.4</h1>
 <p align="center"><a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a></p>
 <p align="center"><b>SPACEFARER RETRO REMASTERS</b><br>A native PC adventure with automatic HD textures and living environments.</p>
 <p align="center"><a href="https://github.com/spacefarergames/Rayman264RecompHD/releases/latest"><img alt="Download Windows" src="https://img.shields.io/badge/DOWNLOAD-Windows_x64-f2b535?style=for-the-badge"></a></p>
 
 ![HD menu artwork](assets/menu-background.png)
 
-An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters Ã‚© Ubisoft. Independent of Ubisoft and the upstream projects.
+An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters © Ubisoft. Independent of Ubisoft and the upstream projects.
 
 ## Download and play
 
-1. Get **Rayman264RecompHD-1.0.3-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
+1. Get **Rayman264RecompHD-1.0.4-Windows-x64.zip** from [Releases](https://github.com/spacefarergames/Rayman264RecompHD/releases/latest).
 2. Extract the entire folder into a writable location. Run **Rayman2Recompiled.exe**.
 3. Select your own **Rayman 2: The Great Escape (USA)** ROM, then play.
 
-The Windows ZIP includes **1,163 ready-to-use HD texture replacements**, enabled on first launch. No ROM is included. Supported USA revision 1.0: `.z64`, `.n64` or `.v64` (any byte order), or a ZIP with one ROM. The normalized image is 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
+The Windows ZIP includes **1,169 ready-to-use HD texture replacements**, enabled on first launch. No ROM is included. Supported USA revision 1.0: `.z64`, `.n64` or `.v64` (any byte order), or a ZIP with one ROM. The normalized image is 32 MiB, SHA-1 `50558356b059ad3fbaf5fe95380512b9dceaaf52`.
 
 Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upscaled in the background, and loaded during play. Bundled replacements are available immediately. Newly encountered textures use their originals while the background cache fills, then switch during play. The Microsoft C++ app-local runtime is included. No separate Python or Upscayl installation is required. AI upscaling requires a Vulkan-capable GPU; rendering supports Direct3D 12 and Vulkan.
 
@@ -24,13 +24,13 @@ Upscayl **Lite 4x** is bundled. Seen textures are captured asynchronously, upsca
 |---|---|
 | HD textures | Bundled pack, bounded capture queue, Lite worker and incremental replacements |
 | Translucent effects | Native soft alpha for captured lums, punch effects, flames and other intensity sprites; exact binary cutouts |
-| HD Rayman (on by default) | Promo-art mesh follows native part transforms and vertex deformation; Graphics toggle restores the original |
+| HD characters | HD Rayman, Globox and Ly follow native animation. HD guards are temporarily disabled. Razorbeard replaces only his hat. Individual Graphics toggles |
 | 2D assets | Text, HUD, logos and stable CPU-rendered boot screens |
 | Grass | Texture colors, randomized curved blades, gentle wind, reactive bending and anchored roots |
 | Foliage | 25 reviewed turf, broadleaf and fern profiles sampled from the supplied HD pack; slow forest motes |
-| Planar shadows | Soft projected character silhouettes and nearby compact objects/geometry, clipped to ground triangles without ray tracing |
+| Raster shadows | Soft character/object silhouettes and nearby level geometry, broader contact shadows and AO without ray tracing |
 | Lighting | Stable camera-relative lighting, player-following fill, bloom, contact shadows and AO |
-| Water | Ripples, glints and view-dependent sky/canopy environment reflections |
+| Water | Layered waves, actor-reactive ripples, filtered highlights and Fresnel environment reflections; no ray tracing |
 | Presentation | HD artwork, animated launcher, blurred panels and 1.0 branding |
 | Timing/audio | Native attract-demo pacing, continuous resampling and selectable buffering |
 
@@ -88,8 +88,22 @@ Thanks to [n64hub](https://github.com/n64hub/rayman-2-recomp), [N64Recomp](https
 
 Code: [GPL-3.0](LICENSE). Dependencies retain their licenses; Upscayl's separate backend is AGPL-3.0. Release notices include source information. [Artwork/logo attribution](assets/branding-attribution.txt). The release includes the supplied game-derived texture pack. Additional captures stay on the player's machine. [HD model attribution and CC BY 4.0 license](assets/models/ATTRIBUTION.md).
 
-The HD face uses the original animated eye/mouth materials and UVs, fitted to the HD facial surfaces with proportion-scaled deformation. Both hair pieces use the source model’s repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.
+The HD face uses the original animated eye materials and native facial deformation, fitted to the HD surfaces. The outer face keeps its skin atlas and the mouth cavity retains its interior textures. Both hair pieces use the source model's repeating texture sampler. Live upscaling now yields to frame/audio pressure even in Fast mode. New installations use a 60 FPS cap, Background upscaling and the Stable audio buffer.
 
-## Unreleased material and character improvements
+## New in 1.0.4
 
-The development build adds raster water waves and environment response, Level Texture Depth and broader AO, plus optional Globox, Henchman 800, Razorbeard and Ly adapters. Rayman’s mouth keeps the HD cavity/teeth/tongue atlas, and the eye mapping excludes the dark border. See [details and limits](docs/hd-materials-and-actors.md) and [model credits](assets/models/ATTRIBUTION.md). These changes are not in the existing 1.0.3 download.
+Talking-face fixes, the original guard models, HD boot logos, reactive water and broader raster shadows join the larger HD texture pack. See [release notes](docs/release-1.0.4.md), [validation](docs/validation-1.0.4.md) and [feature limits](docs/hd-materials-and-actors.md). Earlier screenshots above remain available.
+
+### Additional 1.0.4 captures
+
+HD Rayman with fitted eyelids and the source skin atlas restored around the mouth:
+
+![HD Rayman face in 1.0.4](docs/screenshots/rayman-face-104.jpg)
+
+Globox during the original conversation, with native eye layers and head/jaw deformation:
+
+![HD Globox conversation](docs/screenshots/globox-face-104.jpg)
+
+Fairy Glade with HD Rayman, animated water materials and soft raster shadows:
+
+![Fairy Glade raster effects](docs/screenshots/fairy-glade-water-104.jpg)

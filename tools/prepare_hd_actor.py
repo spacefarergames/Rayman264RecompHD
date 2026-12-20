@@ -57,6 +57,22 @@ def fit_part(points,reference,axes=None):
     return permutation,np.array(sign),lo,span/extent,low,score
 
 
+def native_surface_weights(point,reference,triangles):
+    query=np.array(point);ref=np.array(reference)[:,:3];best=None
+    for tri in triangles:
+        a,b,c=ref[tri];ab=b-a;ac=c-a;aq=query-a
+        aa=float(ab@ab);cc=float(ac@ac);bc=float(ab@ac);den=aa*cc-bc*bc;candidates=[]
+        if abs(den)>1e-8:
+            u=(float(aq@ab)*cc-float(aq@ac)*bc)/den;v=(float(aq@ac)*aa-float(aq@ab)*bc)/den
+            if u>=0 and v>=0 and u+v<=1:candidates.append(np.array([1-u-v,u,v]))
+        points=[a,b,c]
+        for i in range(3):
+            j=(i+1)%3;edge=points[j]-points[i];t=np.clip(float((query-points[i])@edge)/max(float(edge@edge),1e-8),0,1);weights=np.zeros(3);weights[i]=1-t;weights[j]=t;candidates.append(weights)
+        for weights in candidates:
+            delta=weights@ref[tri]-query;distance=float(delta@delta)
+            if best is None or distance<best[0]:best=distance,list(tri),weights.tolist()
+    return best[1]+[best[1][-1]],best[2]+[0.0]
+
 def association_radius(binding,groups):
     # Quantized part origins differ. Measure in the shared native view frame,
     # then leave room for extended arms/tails rather than clipping to the torso.
@@ -118,7 +134,7 @@ def convert(glb,binding,output):
             material_id=primitive.get('material',0);material=doc['materials'][material_id];factor=material.get('pbrMetallicRoughness',{}).get('baseColorFactor',[1,1,1,1])
             if factor[3]<=.001:continue
             positions=attribute(primitive,'POSITION');normals=attribute(primitive,'NORMAL');uvs=attribute(primitive,'TEXCOORD_0');joints=attribute(primitive,'JOINTS_0').astype(int) if skin else None;weights=attribute(primitive,'WEIGHTS_0') if skin else None
-            transformed=[];transformed_normals=[];assignments=[]
+            transformed=[];transformed_normals=[];assignments=[];face_influences=[]
             for vi,(position,normal) in enumerate(zip(positions,normals)):
                 if skin:
                     total=max(weights[vi].sum(),1e-8);matrix=sum((matrices[j]*w/total for j,w in zip(joints[vi],weights[vi])),np.zeros((4,4)))
@@ -128,8 +144,15 @@ def convert(glb,binding,output):
                 else:matrix=worlds[node_index];influence={0:1}
                 point=(matrix@np.append(position,1))[:3];n=np.linalg.inv(matrix[:3,:3]).T@normal;n/=max(np.linalg.norm(n),1e-8)
                 transformed.append(point);transformed_normals.append(n);assignments.append(influence)
+                facial=sum(float(weight) for joint,weight in zip(joints[vi],weights[vi]) if skin['joints'][joint] in set(binding.get('facialJoints',[]))) if skin else 0
+                face_influences.append(min(1.0,facial))
             indices=[int(v[0]) for v in accessor(doc,binary,primitive['indices'])]
             texture=image_for(material_id)
+            atlas=np.asarray(Image.open(output/images[texture]).convert('RGB'))
+            outer_skin=[]
+            for uv in uvs:
+                rgb=atlas[int((uv[1]%1)*atlas.shape[0])%atlas.shape[0],int((uv[0]%1)*atlas.shape[1])%atlas.shape[1]].astype(float)
+                outer_skin.append(rgb[2]>50 and rgb[2]>rgb[0]*1.1 and rgb[2]>rgb[1]*.9)
             for a in range(0,len(indices),3):
                 tri=indices[a:a+3];influence={}
                 for vi in tri:
@@ -139,11 +162,13 @@ def convert(glb,binding,output):
                 if override is not None:part=next(i for i,p in enumerate(parts) if p["name"]==override)
                 if parts[part]['name'] in binding.get('nativeParts',[]):
                     native_part_triangles+=1;continue
-                bucket=buckets[part].setdefault(material_id,dict(texture=texture,sourceMesh=node['mesh'],color=[1,1,1,factor[3]],vertices=[],indices=[],lookup={}))
+                native_material=bool(parts[part].get('nativeMouthDrawVertices') and max(face_influences[i] for i in tri)>.15 and sum(outer_skin[i] for i in tri)>=2)
+                bucket=buckets[part].setdefault((material_id,native_material),dict(texture=-1 if native_material else texture,sourceMesh=node['mesh'],nativeMaterial=native_material,nativeDrawVertices=parts[part].get('nativeMouthDrawVertices',0) if native_material else 0,color=[1,1,1,factor[3]],vertices=[],indices=[],lookup={}))
                 for vi in tri:
                     key=(node_index,node['mesh'],primitive['attributes']['POSITION'],vi)
                     if key not in bucket['lookup']:
                         bucket['lookup'][key]=len(bucket['vertices']);bucket['vertices'].append(dict(position=transformed[vi].tolist(),normal=transformed_normals[vi].tolist(),uv=uvs[vi].tolist()))
+                        if face_influences[vi]>.0001:bucket['vertices'][-1]['deformationWeight']=face_influences[vi]
                     bucket['indices'].append(bucket['lookup'][key])
     result=dict(format=2,sourceSHA256=hashlib.sha256(glb.read_bytes()).hexdigest(),actor=binding['id'],source='SAB64 / '+binding['label'],textures=images,profiles=[],retainedNativeTriangles=native_part_triangles,associationRadius=association_radius(binding,groups),anchorProfile=binding.get("anchorProfile","body"))
     body_address=addresses[parts[0]['world']]
@@ -172,10 +197,15 @@ def convert(glb,binding,output):
                 point=(np.array(vertex['position'])[list(permutation)]*sign-low)*scale+native_low
                 normal=np.array(vertex['normal'])[list(permutation)]*sign/scale
                 normal/=max(np.linalg.norm(normal),1e-8)
-                distances=((ref[candidates,:3]-point)**2).sum(1);nearest=np.argsort(distances)[:4];j=candidates[nearest];inv=1/np.maximum(distances[nearest],1);w=inv/inv.sum()
+                if section.get('nativeMaterial'):
+                    j,w=native_surface_weights(point,reference,part['nativeMouthFaces']);j=np.array(j);w=np.array(w)
+                else:
+                    distances=((ref[candidates,:3]-point)**2).sum(1);nearest=np.argsort(distances)[:4];j=candidates[nearest];inv=1/np.maximum(distances[nearest],1);w=inv/inv.sum()
                 vertex.update(position=np.round(point,6).tolist(),normal=np.round(normal,7).tolist(),joints=j.tolist(),weights=np.round(w,8).tolist())
         profile=dict(name=part['name'],fitAxes=list(permutation)+sign.tolist(),matrixOffset=addresses[part['world']]-body_address,reference=reference,uvMask=mask,sections=sections,rigid=part.get("rigid",part["name"] not in ("body","head","chest")),deformationWeight=part.get("deformationWeight",1.0))
         if 'maxVertices' in part:profile['maxVertices']=part['maxVertices']
+        if 'nativeRetainedDrawVertices' in part:profile['nativeRetainedDrawVertices']=part['nativeRetainedDrawVertices']
+        if 'commonAnchorMaxZ' in part:profile['commonAnchorMaxZ']=part['commonAnchorMaxZ']
         result['profiles'].append(profile)
         print(binding['id'],part['name'],len(reference),'native vertices',sum(len(s['indices'])//3 for s in sections),'HD triangles','fit',round(score,4),'axes',permutation,sign.tolist(),flush=True)
     if len(images)>32:raise ValueError('Model needs too many material images')

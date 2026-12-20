@@ -139,6 +139,20 @@ class PipelineTests(unittest.TestCase):
         db=json.loads((worker.pack/"rt64.json").read_text())
         self.assertEqual(db["textures"][0]["path"],relative)
 
+    def test_upgrade_manifest_replaces_stale_worker_path_without_downgrade(self):
+        key="0123456789abcdef";relative="textures/upgraded.alpha2.png"
+        upgraded=png(16,24)
+        (self.worker.pack/relative).write_bytes(upgraded)
+        (self.worker.pack/"rt64.json").write_text(json.dumps({"textures":[{"path":relative,"hashes":{"rt64":key}}]}))
+        self.worker.state_path.write_text(json.dumps({key:{"path":"textures/old.png","alphaPolicy":1},"fedcba9876543210":{"path":"textures/user.png"}}))
+        worker=Worker(self.root,self.binary,self.root,"test")
+        self.assertTrue(worker.state[key]["prebuilt"])
+        self.assertIn("fedcba9876543210",worker.state)
+        with patch("hd_textures.subprocess.run") as gpu:
+            worker.scan(force=True);gpu.assert_not_called()
+        self.assertEqual((worker.pack/relative).read_bytes(),upgraded)
+        self.assertEqual(worker.state[key]["path"],relative)
+
     def test_incremental_and_archive(self):
         with patch("hd_textures.subprocess.run", side_effect=self.upscale) as gpu:
             self.assertTrue(self.worker.scan(force=True))

@@ -76,6 +76,7 @@ class NativeModelBindingTests(unittest.TestCase):
         head=next(p for p in self.model['profiles'] if p['name']=='head')
         faces={s['sourceMesh']:s for s in head['sections'] if s.get('nativeReference')}
         self.assertEqual(set(faces),{3,7,11})
+        self.assertFalse(any(section.get("nativeMaterial",False) for section in head["sections"]))
         self.assertEqual([len(faces[i]['nativeReference']) for i in (3,7,11)],[6,9,9])
         self.assertEqual([faces[i]['nativeSide'] for i in (3,7,11)],[0,1,-1])
         self.assertFalse(any(head['uvMask'][60:]))
@@ -96,7 +97,7 @@ class NativeModelBindingTests(unittest.TestCase):
                 native_span=max(v[k] for v in reference)-min(v[k] for v in reference)
                 hd_span=max(v['position'][k] for v in vertices)-min(v['position'][k] for v in vertices)
                 scale=section['nativeDeformationScale'][k]
-                self.assertAlmostEqual(scale*native_span,hd_span,places=4)
+                if not section.get("nativeMaterial"):self.assertAlmostEqual(scale*native_span,hd_span,places=4)
                 center=sum(v[k] for v in reference)/len(reference)
                 deltas=[17+.35*(v[k]-center) for v in reference]
                 translation=sum(deltas)/len(deltas)
@@ -140,6 +141,13 @@ class NativeModelBindingTests(unittest.TestCase):
         self.assertEqual(native_axes([1,0,0],'hand'),[0,0,1])
         self.assertEqual(native_axes([0,0,1],'foot'),[-1,0,0])
 
+
+class TalkingJawTests(unittest.TestCase):
+ def test_outer_head_skin_is_bound_to_native_mouth_surface(self):
+  model=json.loads((Path(__file__).resolve().parents[1]/'assets/models/rayman/rayman.r2hd.json').read_text());head=next(p for p in model['profiles'] if p['name']=='head');vertices=[v for s in head['sections'] if s['sourceMesh']==1 for v in s['vertices']];jaw=[v for v in vertices if v.get('mouthWeight',0)>.0001]
+  self.assertGreater(len(jaw),100);self.assertTrue(any(v.get('mouthWeight',0)==0 for v in vertices))
+  for vertex in jaw:
+   self.assertTrue(all(0<=j<6 for j in vertex['mouthJoints']));self.assertAlmostEqual(sum(vertex['mouthWeights']),1,places=6)
 
 if __name__ == '__main__':
     unittest.main()
