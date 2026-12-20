@@ -1,24 +1,24 @@
 <p align="center"><img src="assets/rayman2-logo.png" width="420" alt="Rayman 2"></p>
-<h1 align="center">HD RECOMP Ã‚Â· 1.0.6</h1>
+<h1 align="center">HD RECOMP | 1.0.6</h1>
 <p align="center"><a href="https://recomplauncher.com/game/rayman264recomphd"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a></p>
 <p align="center"><b>SPACEFARER RETRO REMASTERS</b><br>A native PC adventure with automatic HD textures and living environments.</p>
 <p align="center"><a href="https://github.com/spacefarergames/Rayman264RecompHD/releases/latest"><img alt="Download Windows" src="https://img.shields.io/badge/DOWNLOAD-Windows_x64-f2b535?style=for-the-badge"></a></p>
 
 ![HD menu artwork](assets/menu-background.png)
 
-An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters Ã‚Â© Ubisoft. Independent of Ubisoft and the upstream projects.
+An unofficial, AI-assisted fork of [n64hub/rayman-2-recomp](https://github.com/n64hub/rayman-2-recomp), built on N64Recomp, N64ModernRuntime, RT64 and RecompFrontend. Game and characters (c) Ubisoft. Independent of Ubisoft and the upstream projects.
 
 ## New in 1.0.6
 
-**Animated 3D Lums Ã‚Â· extended object visibility Ã‚Â· polished Graphics controls**
+**Animated 3D Lums | extended object visibility | polished Graphics controls**
 
-Lums gain sprite-derived 3D depth and gently articulated wings while retaining the original artwork, glow and animation frames. **Graphics Ã¢â€ â€™ Animated 3D Lums** switches the effect on or off. Small or over-budget Lums retain their original rendering; the models keep the game's camera-facing presentation.
+Lums gain sprite-derived 3D depth and gently articulated wings while retaining the original artwork, glow and animation frames. **Graphics > Animated 3D Lums** switches the effect on or off. Small or over-budget Lums retain their original rendering; the models keep the game's camera-facing presentation.
 
 **Object Draw Distance** offers Original, Extended (2x, default) and Far (3x). Loaded Lums, cages, actors and props fade farther away, within the engine's limits. Sector streaming and camera clipping remain active. Graphics controls now disable together when their parent effect is off, with clearer keyboard focus and unavailable HD guards shown as off.
 
 The Windows download bundles **1,451 HD textures, 1,451 normal maps, the RTZ and Upscayl Lite**. No extra download is needed for the texture pack. The public build imports your own supported ROM.
 
-[Release notes](docs/release-1.0.6.md) Ã‚Â· [Validation and limits](docs/validation-1.0.6.md) Ã‚Â· [Lum details](docs/collectibles.md) Ã‚Â· [RecompLauncher](https://recomplauncher.com/game/rayman264recomphd)
+[Release notes](docs/release-1.0.6.md) | [Validation and limits](docs/validation-1.0.6.md) | [Lum details](docs/collectibles.md) | [RecompLauncher](https://recomplauncher.com/game/rayman264recomphd)
 
 ![HD Rayman, Lums and Fairy Glade vegetation](docs/screenshots/fairy-glade-lums-106.jpg)
 ![HD Rayman in the Woods of Light, 1.0.6](docs/screenshots/woods-hd-rayman-106.jpg)
@@ -26,15 +26,15 @@ The Windows download bundles **1,451 HD textures, 1,451 normal maps, the RTZ and
 
 ## Retained from 1.0.5
 
-**1,451 HD textures + 1,451 normal maps Ã‚Â· 282 added end-game textures Ã‚Â· softer edges**
+**1,451 HD textures + 1,451 normal maps | 282 added end-game textures | softer edges**
 
 Rayman's talking mouth uses the HD jaw rig and a separate red interior. Ly follows the native blinking material, and Uglette retains her pink colours. Facial parts are matched across native material batches; nearby Globox-family characters are checked against their own scale.
 
 The final-boss attack fix handles a missing script object without discarding the evaluator's continuation. Rayman's part shadows combine into one silhouette, and oversized level-shadow clusters are rejected. Transparent texture borders receive colour padding and a one-texel coverage treatment; replacement sampling is continuous while framebuffer COPY operations retain their original rules.
 
-Generated normal maps add subtle surface depth and restrained shine without ray tracing. **Graphics Ã¢â€ â€™ Normal Maps, Normal Depth and Surface Shine** control the effect. Maps load asynchronously, fade with distance and apply to opaque 3D surfaces; menus, text, logos and framebuffer transitions remain flat. Generated depth estimates are artistic approximations rather than authored geometry.
+Generated normal maps add subtle surface depth and restrained shine without ray tracing. **Graphics > Normal Maps, Normal Depth and Surface Shine** control the effect. Maps load asynchronously, fade with distance and apply to opaque 3D surfaces; menus, text, logos and framebuffer transitions remain flat. Generated depth estimates are artistic approximations rather than authored geometry.
 
-[Release notes](docs/release-1.0.5.md) Ã‚Â· [Validation and limits](docs/validation-1.0.5.md) Ã‚Â· [Open in RecompLauncher](https://recomplauncher.com/game/rayman264recomphd)
+[Release notes](docs/release-1.0.5.md) | [Validation and limits](docs/validation-1.0.5.md) | [Open in RecompLauncher](https://recomplauncher.com/game/rayman264recomphd)
 
 ![Fairy Glade with HD textures, normal maps and vegetation](docs/screenshots/fairy-glade-normal-maps-105.jpg)
 ![Pink Uglette in the ending](docs/screenshots/uglette-pink-105.jpg)
